@@ -3,13 +3,13 @@ from apps.system_setting.models import AboutSystem, SMTPSetting, SocialMedia, Sy
 def seed_system_setting():
 
     system_setting = {
-        "name": "Enter you application name",
-        "title": "Your Title",
-        "email": "your_email@example.com",
-        "copyright": "©2026 Enter you application name",
+        "name": "GIFT KHANA",
+        "title": "GIFT KHANA",
+        "email": "support@giftkhana.com",
+        "copyright": "©2026 GIFT KHANA",
         "logo": "system_setting/logo/1.png",
         "favicon": "system_setting/favicon/1.png",
-        "description": "Your description here.",
+        "description": "a home for personalized gifts",
     }
 
     AboutSystem.objects.get_or_create(defaults=system_setting)
@@ -48,7 +48,7 @@ def seed_smtp_credentials():
 
 def seed_system_color():
     SystemColor.objects.get_or_create({
-        "name" : "orange",
-        "code" : "#FFA500"
+        "name" : "Primary Color",
+        "code" : "#FFF1DC"
     })
     print("✅ System Color seeded successfully.")
