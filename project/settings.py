@@ -90,6 +90,7 @@ INSTALLED_APPS = [
     "apps.cms",
     "apps.subscription.apps.SubscriptionConfig",
     "apps.notification.apps.NotificationConfig",
+    "apps.psd_manager.apps.PsdManagerConfig",
 
 ]
 
