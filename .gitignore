@@ -204,3 +204,7 @@ __marimo__/
 staticfiles/
 serviceAccountKey.json
 .env
+media/generated/
+media/psd_previews/
+media/psds/
+media/thumbnails/
