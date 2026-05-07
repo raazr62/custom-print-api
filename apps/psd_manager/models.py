@@ -15,6 +15,7 @@ class ProductPSD(models.Model):
     psd_name = models.CharField(max_length=255, null=True, blank=True)
     psd_file = models.FileField(upload_to='psds/', null=True, blank=True)
     preview_image = models.ImageField(upload_to='psd_previews/', null=True, blank=True)
+    public_preview_image = models.ImageField(upload_to='psd_previews/', null=True, blank=True)
     psd_type = models.CharField(max_length=20, choices=[('preview', 'Preview'), ('mockup', 'Mockup')], default='preview')
     order = models.PositiveIntegerField(default=1)
     mesh_json = models.JSONField(null=True, blank=True)

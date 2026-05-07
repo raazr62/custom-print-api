@@ -17,7 +17,7 @@ def trigger_mesh_extraction(sender, instance, created, **kwargs):
             lambda psd_id=instance.id: extract_psd_mesh_task.delay(psd_id)
         )
 
-    if created or not instance.preview_image:
+    if created or not instance.preview_image or not instance.public_preview_image:
         transaction.on_commit(
             lambda psd_id=instance.id: generate_psd_preview_task.delay(psd_id)
         )
