@@ -1,18 +1,12 @@
-from django.shortcuts import render
+import os
+from django.conf import settings
+import uuid
 from .models import Product, ProductPSD
 from rest_framework.views import APIView
 from apps.utils.helpers import success, error
 from rest_framework.permissions import IsAuthenticated, AllowAny
 from .utils.extract_psd_shape import extract_shapes
 from .serializers import ProductSerializer
-
-import os
-from django.conf import settings
-
-from rest_framework.views import APIView
-from rest_framework.response import Response
-
-from .models import ProductPSD
 from .services.mockup_engine import MockupEngine
 
 
@@ -23,7 +17,7 @@ class ProductsView(APIView):
     def get(self, request):
         try:
             product = Product.objects.all()
-            serializer = ProductSerializer(product, many=True)
+            serializer = ProductSerializer(product, many=True, context={"request": request})
             return success(data=serializer.data, message="Products retrieved successfully.", status_code=200)
         
         except Exception as e:
@@ -51,6 +45,9 @@ class MockupsView(APIView):
                     preview_url = psd.preview_image.url
             except Exception:
                 preview_url = None
+
+            if preview_url and preview_url.startswith("/"):
+                preview_url = request.build_absolute_uri(preview_url)
 
             shapes = []
             if psd.mesh_json:
@@ -117,5 +114,71 @@ class GenerateMockupView(APIView):
         except Exception as e:
             return error(message=str(e), errors=None, status_code=500)
 
-# # Preview PSD
-# class PreviewPSDView(APIView):
+# PSD Preview
+class PreviewPSDView(APIView):
+    permission_classes = [AllowAny]
+
+    def post(self, request, product_id):
+
+        try:
+            product = Product.objects.get(id=product_id)
+        except Product.DoesNotExist:
+            return error(message="Product not found.", errors=None, status_code=404)
+
+        image = request.FILES.get("image")
+        if not image:
+            return error(message="Image required", errors=None, status_code=400)
+
+        psds = ProductPSD.objects.filter(product_id=product.id, psd_type="preview").order_by("order", "id")
+        if not psds.exists():
+            return success(
+                data={"product_id": product.id, "mockups": []},
+                message="No preview PSDs found for this product.",
+                status_code=200,
+            )
+
+        output_dir = os.path.join(settings.MEDIA_ROOT, "generated")
+        os.makedirs(output_dir, exist_ok=True)
+
+        results = []
+
+        for psd_obj in psds:
+            if not psd_obj.psd_file:
+                return error(
+                    message=f"PSD file is missing for PSD id {psd_obj.id}.",
+                    errors=None,
+                    status_code=400,
+                )
+            if not psd_obj.mesh_json:
+                return error(
+                    message=f"Mesh data not ready yet for PSD id {psd_obj.id}.",
+                    errors=None,
+                    status_code=400,
+                )
+
+            engine = MockupEngine(
+                psd_path=psd_obj.psd_file.path,
+                mesh_json=psd_obj.mesh_json,
+                user_image=image,
+            )
+
+            final_image = engine.generate()
+            filename = f"preview_mockup_{psd_obj.id}_{uuid.uuid4().hex}.png"
+            output_path = os.path.join(output_dir, filename)
+            final_image.save(output_path)
+
+            image_url = request.build_absolute_uri(f"{settings.MEDIA_URL}generated/{filename}")
+            results.append(
+                {
+                    "psd_id": psd_obj.id,
+                    "psd_name": psd_obj.psd_name,
+                    "order": psd_obj.order,
+                    "image": image_url,
+                }
+            )
+
+        return success(
+            data={"product_id": product.id, "mockups": results},
+            message="Preview mockups generated successfully.",
+            status_code=200,
+        )
