@@ -139,6 +139,18 @@ def get_unfold_settings():
                             "link": reverse_lazy("admin:cms_faq_changelist"),
                         },
                     ],
+                },
+                {
+                    "title": _("PSD Uploader"),
+                    "separator": True,
+                    "collapsible": True,
+                    "items": [
+                        {
+                            "title": _("PSDs"),
+                            "icon": "image",
+                            "link": reverse_lazy("admin:psd_manager_product_changelist"),
+                        },
+                    ],
                 }
             ],
         },
