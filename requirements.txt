@@ -87,3 +87,6 @@ uvicorn==0.34.0
 vine==5.1.0
 wcwidth==0.3.5
 whitenoise==6.9.0
+
+# numpy linux version
+# pip install "numpy==1.26.4" --no-cache-dir
