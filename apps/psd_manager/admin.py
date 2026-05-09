@@ -5,15 +5,32 @@ from django.utils.html import format_html
 from django.utils.text import Truncator
 from unfold.admin import ModelAdmin, TabularInline
 from .models import Product, ProductPSD
-
+from django import forms
 import json
 
+
+# PSD Uploader admin form
+class ProductPSDAdminForm(forms.ModelForm):
+    class Meta:
+        model = ProductPSD
+        fields = [
+            'psd_file'
+        ]
+
+        widgets = {
+            'psd_file': forms.FileInput(
+                attrs={
+                    'accept': '.psd'
+                }
+            )
+        }
 
 class DjangoDefaultClearableFileInput(ClearableFileInput):
     template_name = "django/forms/widgets/clearable_file_input.html"
 
 # PSD file
 class ProductPSDInline(TabularInline):
+    form = ProductPSDAdminForm
     model = ProductPSD
     extra = 1
 
