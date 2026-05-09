@@ -40,8 +40,11 @@ if DEBUG:
     CORS_ALLOW_CREDENTIALS = True
     CSRF_TRUSTED_ORIGINS = [
         'https://localhost',
+        'https://localhost:3000',
         'https://127.0.0.1',
-        'http://127.0.0.1:5500'
+        'http://127.0.0.1:5500',
+        'https://rowen-overgrievous-jacinda.ngrok-free.dev',
+        'https://gift-khana.vercel.app'
     ]
 
 else:
@@ -51,6 +54,7 @@ else:
     CSRF_TRUSTED_ORIGINS = [
         'https://yourfrontend.com', 
         'https://yourbackend.com',  
+        'https://gift-khana.vercel.app',
     ]
 
 
@@ -90,6 +94,7 @@ INSTALLED_APPS = [
     "apps.cms",
     "apps.subscription.apps.SubscriptionConfig",
     "apps.notification.apps.NotificationConfig",
+    "apps.psd_manager.apps.PsdManagerConfig",
 
 ]
 

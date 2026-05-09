@@ -1,0 +1,184 @@
+import os
+from django.conf import settings
+import uuid
+from .models import Product, ProductPSD
+from rest_framework.views import APIView
+from apps.utils.helpers import success, error
+from rest_framework.permissions import IsAuthenticated, AllowAny
+from .utils.extract_psd_shape import extract_shapes
+from .serializers import ProductSerializer
+from .services.mockup_engine import MockupEngine
+
+
+# All Products 
+class ProductsView(APIView):
+    permission_classes = [AllowAny]
+
+    def get(self, request):
+        try:
+            product = Product.objects.all()
+            serializer = ProductSerializer(product, many=True, context={"request": request})
+            return success(data=serializer.data, message="Products retrieved successfully.", status_code=200)
+        
+        except Exception as e:
+            return error(message=str(e), errors=None, status_code=500)
+
+# Mockup Shape 
+class MockupsView(APIView):
+    permission_classes = [AllowAny]
+
+    def get(self, request, product_id):
+        try:
+            product = Product.objects.get(id=product_id)
+        except Product.DoesNotExist:
+            return error(message="Product not found.", errors=None, status_code=404)
+
+        psds = ProductPSD.objects.filter(product_id=product_id).order_by('order', 'id')
+
+        items = []
+        for psd in psds:
+            preview_url = None
+            try:
+                if getattr(psd, "public_preview_image", None):
+                    preview_url = psd.public_preview_image.url
+                elif psd.preview_image:
+                    preview_url = psd.preview_image.url
+            except Exception:
+                preview_url = None
+
+            if preview_url and preview_url.startswith("/"):
+                preview_url = request.build_absolute_uri(preview_url)
+
+            shapes = []
+            if psd.mesh_json:
+                shapes = extract_shapes(psd.mesh_json)
+
+            items.append(
+                {
+                    "id": psd.id,
+                    "psd_name": psd.psd_name,
+                    "psd_type": psd.psd_type,
+                    "order": psd.order,
+                    "preview_image": preview_url,
+                    "has_mesh_json": bool(psd.mesh_json),
+                    "shapes": shapes,
+                }
+            )
+
+        return success(
+            data={"product_id": product.id, "psds": items},
+            message="Product PSD shapes retrieved successfully.",
+            status_code=200,
+        )
+
+# Generate Mockup from PSD
+class GenerateMockupView(APIView):
+    permission_classes = [AllowAny]
+
+    def post(self, request, psd_id):
+
+        try:
+            psd_obj = ProductPSD.objects.get(id=psd_id)
+        except ProductPSD.DoesNotExist:
+            return error(message="PSD not found.", errors=None, status_code=404)
+
+        try:
+            if not psd_obj.psd_file:
+                return error(message="PSD file is missing.", errors=None, status_code=400)
+
+            if not psd_obj.mesh_json:
+                return error(message="PSD does not have mesh JSON data.", errors=None, status_code=400)
+            image = request.FILES.get("image")
+
+            if not image:
+                return error(message="Image required", errors=None, status_code=400)
+
+            engine = MockupEngine(
+                psd_path=psd_obj.psd_file.path,
+                mesh_json=psd_obj.mesh_json,
+                user_image=image
+            )
+
+            final_image = engine.generate()
+
+            output_dir = os.path.join(settings.MEDIA_ROOT, "generated")
+            os.makedirs(output_dir, exist_ok=True)
+
+            filename = f"mockup_{psd_id}.png"
+            output_path = os.path.join(output_dir, filename)
+            final_image.save(output_path)
+
+            image_url = request.build_absolute_uri(f"{settings.MEDIA_URL}generated/{filename}")
+            return success(data={"image": image_url}, message="Mockup generated successfully.", status_code=200)
+
+        except Exception as e:
+            return error(message=str(e), errors=None, status_code=500)
+
+# PSD Preview
+class PreviewPSDView(APIView):
+    permission_classes = [AllowAny]
+
+    def post(self, request, product_id):
+
+        try:
+            product = Product.objects.get(id=product_id)
+        except Product.DoesNotExist:
+            return error(message="Product not found.", errors=None, status_code=404)
+
+        image = request.FILES.get("image")
+        if not image:
+            return error(message="Image required", errors=None, status_code=400)
+
+        psds = ProductPSD.objects.filter(product_id=product.id, psd_type="preview").order_by("order", "id")
+        if not psds.exists():
+            return success(
+                data={"product_id": product.id, "mockups": []},
+                message="No preview PSDs found for this product.",
+                status_code=200,
+            )
+
+        output_dir = os.path.join(settings.MEDIA_ROOT, "generated")
+        os.makedirs(output_dir, exist_ok=True)
+
+        results = []
+
+        for psd_obj in psds:
+            if not psd_obj.psd_file:
+                return error(
+                    message=f"PSD file is missing for PSD id {psd_obj.id}.",
+                    errors=None,
+                    status_code=400,
+                )
+            if not psd_obj.mesh_json:
+                return error(
+                    message=f"Mesh data not ready yet for PSD id {psd_obj.id}.",
+                    errors=None,
+                    status_code=400,
+                )
+
+            engine = MockupEngine(
+                psd_path=psd_obj.psd_file.path,
+                mesh_json=psd_obj.mesh_json,
+                user_image=image,
+            )
+
+            final_image = engine.generate()
+            filename = f"preview_mockup_{psd_obj.id}_{uuid.uuid4().hex}.png"
+            output_path = os.path.join(output_dir, filename)
+            final_image.save(output_path)
+
+            image_url = request.build_absolute_uri(f"{settings.MEDIA_URL}generated/{filename}")
+            results.append(
+                {
+                    "psd_id": psd_obj.id,
+                    "psd_name": psd_obj.psd_name,
+                    "order": psd_obj.order,
+                    "image": image_url,
+                }
+            )
+
+        return success(
+            data={"product_id": product.id, "mockups": results},
+            message="Preview mockups generated successfully.",
+            status_code=200,
+        )
