@@ -69,8 +69,15 @@ def generate_psd_preview_task(psd_id):
         filename = f"psd_preview_{psd_obj.id}_{uuid.uuid4().hex}.png"
         psd_obj.preview_image.save(filename, ContentFile(buffer.read()), save=False)
 
-        # 2) Public preview (object only): hide the red mockup section layer.
-        exclude_names = getattr(settings, "PSD_PUBLIC_PREVIEW_EXCLUDE_LAYER_NAMES", ["Rectangle 1"])
+        # 2) Public preview (object only): hide the red marked (design/mask) overlay layer.
+        # Common template patterns:
+        # - "Rectangle 1" (shape layer)
+        # - "front_surface" (smart-object layer)
+        exclude_names = getattr(
+            settings,
+            "PSD_PUBLIC_PREVIEW_EXCLUDE_LAYER_NAMES",
+            ["Rectangle 1", "front_surface"],
+        )
         public_preview = composite_psd(psd, exclude_layer_names=list(exclude_names))
         if public_preview is not None:
             public_buffer = BytesIO()
