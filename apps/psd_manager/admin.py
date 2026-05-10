@@ -7,6 +7,7 @@ from unfold.admin import ModelAdmin, TabularInline
 from .models import Product, ProductPSD
 from django import forms
 import json
+from apps.utils.helpers import admin_image_preview
 
 
 # PSD Uploader admin form
@@ -82,8 +83,9 @@ class ProductPSDInline(TabularInline):
 
 @admin.register(Product)
 class ProductAdmin(ModelAdmin):
-    list_display = ('id', 'name', 'created_at', 'updated_at')
+    list_display = ('id', 'name', 'thumbnail_Preview', 'order', 'updated_at')
     list_display_links = ('id', 'name')
+    list_editable = ('order',)
     search_fields = ('id', 'name',)
     inlines = [ProductPSDInline]
 
@@ -93,3 +95,6 @@ class ProductAdmin(ModelAdmin):
 
     class Media:
         js = ('admin/js/product_thumbnail_preview.js',)
+
+    def thumbnail_Preview(self, obj):
+        return admin_image_preview(obj, 'thumbnail', height=70, rounded=False)

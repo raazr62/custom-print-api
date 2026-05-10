@@ -326,3 +326,15 @@ CELERY_RESULT_SERIALIZER = 'json'
 CELERY_TIMEZONE = 'UTC'
 CELERY_TASK_TRACK_STARTED = True
 CELERY_TASK_TIME_LIMIT = 30 * 60  # 30 minutes
+
+# In local development it's common to not run a Celery worker.
+# Default to eager mode in DEBUG so tasks execute inline.
+CELERY_TASK_ALWAYS_EAGER = config('CELERY_TASK_ALWAYS_EAGER', default=DEBUG, cast=bool)
+CELERY_TASK_EAGER_PROPAGATES = config('CELERY_TASK_EAGER_PROPAGATES', default=True, cast=bool)
+
+# Public PSD preview settings
+PSD_PUBLIC_PREVIEW_EXCLUDE_LAYER_NAMES = config(
+    'PSD_PUBLIC_PREVIEW_EXCLUDE_LAYER_NAMES',
+    default='Rectangle 1,front_surface',
+    cast=lambda v: [s.strip() for s in str(v).split(',') if s.strip()],
+)
