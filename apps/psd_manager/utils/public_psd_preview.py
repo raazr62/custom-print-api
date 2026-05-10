@@ -1,8 +1,14 @@
+import re
+
 from psd_tools import PSDImage
 
 # Public PSD preview
 def composite_psd(psd: PSDImage, *, exclude_layer_names: list[str] | None = None):
-    exclude = {str(n).strip().lower() for n in (exclude_layer_names or []) if n}
+    def _norm(value: str) -> str:
+        return re.sub(r"[\s_\-]+", "", (value or "").strip().lower())
+
+    exclude_exact = {str(n).strip().lower() for n in (exclude_layer_names or []) if n}
+    exclude_norm = {_norm(str(n)) for n in (exclude_layer_names or []) if n}
 
     def layer_filter(layer):
         try:
@@ -19,7 +25,7 @@ def composite_psd(psd: PSDImage, *, exclude_layer_names: list[str] | None = None
 
         try:
             name = (getattr(layer, "name", "") or "").strip().lower()
-            if name and name in exclude:
+            if name and (name in exclude_exact or _norm(name) in exclude_norm):
                 return False
         except Exception:
             pass
