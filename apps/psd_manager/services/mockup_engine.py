@@ -223,38 +223,6 @@ class MockupEngine:
 
         return layer_img
 
-    # # GET PSD LAYER IMAGE
-    # def get_psd_layer_by_name(self, name):
-
-    #     def search(container):
-
-    #         for layer in container:
-
-    #             if layer.name == name:
-
-    #                 try:
-    #                     img = layer.topil()
-
-    #                     if img.mode != "RGBA":
-    #                         img = img.convert("RGBA")
-
-    #                     return img
-
-    #                 except Exception:
-    #                     return None
-
-    #             if layer.is_group():
-
-    #                 result = search(layer)
-
-    #                 if result:
-    #                     return result
-
-    #         return None
-
-    #     return search(self.psd)
-
-
     # GET PSD LAYER IMAGE
     def get_psd_layer_by_name(self, name):
 
@@ -265,21 +233,14 @@ class MockupEngine:
                 if layer.name == name:
 
                     try:
-
-                        # IMPORTANT:
-                        # composite() gives more Photoshop-like rendering
-                        img = layer.composite()
-
-                        if img is None:
-                            return None
+                        img = layer.topil()
 
                         if img.mode != "RGBA":
                             img = img.convert("RGBA")
 
                         return img
 
-                    except Exception as e:
-                        print("Layer render error:", e)
+                    except Exception:
                         return None
 
                 if layer.is_group():
@@ -446,8 +407,7 @@ class MockupEngine:
                         self.user_img,
                         map_x,
                         map_y,
-                        # interpolation=cv2.INTER_LANCZOS4,
-                        interpolation=cv2.INTER_CUBIC,
+                        interpolation=cv2.INTER_LANCZOS4,
                         borderMode=cv2.BORDER_CONSTANT,
                         borderValue=(0, 0, 0, 0),
                     )
