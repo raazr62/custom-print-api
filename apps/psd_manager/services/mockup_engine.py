@@ -538,7 +538,8 @@ class MockupEngine:
                         self.user_img,
                         map_x,
                         map_y,
-                        interpolation=cv2.INTER_LANCZOS4,
+                        # interpolation=cv2.INTER_LANCZOS4,
+                        interpolation=cv2.INTER_CUBIC,
                         borderMode=cv2.BORDER_CONSTANT,
                         borderValue=(0, 0, 0, 0),
                     )
