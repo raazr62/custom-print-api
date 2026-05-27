@@ -108,6 +108,137 @@ class MockupEngine:
 
         return final_image
 
+    # def generate(self):
+
+        final_image = Image.new(
+            "RGBA",
+            (self.canvas_w, self.canvas_h),
+            (0, 0, 0, 0)
+        )
+
+        # support both formats: list or dict with children
+        layers_data = self.mesh_json
+
+        if isinstance(layers_data, dict):
+            layers_data = layers_data.get("children", [])
+
+        if not isinstance(layers_data, list):
+            layers_data = []
+
+        self.target_layer_indices = self.detect_target_layers(
+            layers_data,
+            self.canvas_w,
+            self.canvas_h
+        )
+
+        total_layers = len(layers_data)
+        idx = 0
+
+        while idx < total_layers:
+
+            layer_data = layers_data[idx]
+
+            # skip hidden layer
+            if layer_data.get("hidden", False):
+                idx += 1
+                continue
+
+            # -----------------------------------
+            # BLEND MODE
+            # -----------------------------------
+
+            blend_mode = layer_data.get(
+                "blendMode",
+                "normal"
+            )
+
+            # IMPORTANT:
+            # Smart object / placed layer artwork
+            # should always render in NORMAL mode.
+            # Otherwise white tshirt mockups become
+            # too dark / over contrasted.
+            if "placedLayer" in layer_data:
+                blend_mode = "normal"
+
+            # -----------------------------------
+            # RENDER BASE LAYER
+            # -----------------------------------
+
+            base_img = self.render_layer(
+                layer_data,
+                idx
+            )
+
+            # -----------------------------------
+            # APPLY BLEND
+            # -----------------------------------
+
+            final_image = self.apply_blend_mode(
+                final_image,
+                base_img,
+                blend_mode
+            )
+
+            # -----------------------------------
+            # HANDLE CLIPPING MASK LAYERS
+            # -----------------------------------
+
+            next_idx = idx + 1
+
+            while (
+                next_idx < total_layers
+                and bool(layers_data[next_idx].get("clipping", False))
+            ):
+
+                clipped_layer_data = layers_data[next_idx]
+
+                if not clipped_layer_data.get("hidden", False):
+
+                    clipped_img = self.render_layer(
+                        clipped_layer_data,
+                        next_idx
+                    )
+
+                    # Photoshop clipping mask effect
+                    base_alpha = base_img.getchannel("A")
+
+                    r, g, b, a = clipped_img.split()
+
+                    new_a = ImageChops.multiply(
+                        a,
+                        base_alpha
+                    )
+
+                    masked_clipped_img = Image.merge(
+                        "RGBA",
+                        (r, g, b, new_a)
+                    )
+
+                    # clipped layer blend mode
+                    c_blend = clipped_layer_data.get(
+                        "blendMode",
+                        "normal"
+                    )
+
+                    # IMPORTANT FIX:
+                    # Smart object clipped layers
+                    # should also render as NORMAL
+                    if "placedLayer" in clipped_layer_data:
+                        c_blend = "normal"
+
+                    final_image = self.apply_blend_mode(
+                        final_image,
+                        masked_clipped_img,
+                        c_blend
+                    )
+
+                next_idx += 1
+
+            idx = next_idx
+
+        return final_image
+
+
     # TARGET DETECTION
     def detect_target_layers(self, layers_data, canvas_w, canvas_h):
 
