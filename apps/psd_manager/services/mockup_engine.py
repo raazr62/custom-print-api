@@ -119,7 +119,11 @@ class MockupEngine:
                 continue
 
             if "placedLayer" in layer:
-                target_indices.add(i)
+                name = str(layer.get("name", "")).lower()
+                # Exclude background, default Layer 0, shadow/highlight overlays, and any duplicate copy layers
+                exclude_keywords = ["background", "layer 0", "copy", "shadow", "highlight"]
+                if not any(kw in name for kw in exclude_keywords):
+                    target_indices.add(i)
 
         return target_indices
 
@@ -133,8 +137,14 @@ class MockupEngine:
         if opacity > 1:
             opacity = opacity / 255.0
 
+        psd_layer = self.get_psd_layer_object_by_name(name)
+
+        should_replace = (
+            layer_idx in self.target_layer_indices
+        )
+
         # SMART OBJECT / WARP LAYER
-        if "placedLayer" in layer_data:
+        if "placedLayer" in layer_data and should_replace:
 
             warped_arr = self.run_warp_math(layer_data)
 
@@ -144,18 +154,14 @@ class MockupEngine:
 
             psd_layer_img = self.get_psd_layer_by_name(name)
 
-            left = layer_data["left"]
-            top = layer_data["top"]
+            left = layer_data.get("left", 0)
+            top = layer_data.get("top", 0)
 
-            right = layer_data["right"]
-            bottom = layer_data["bottom"]
+            right = layer_data.get("right", left)
+            bottom = layer_data.get("bottom", top)
 
-            w = right - left
-            h = bottom - top
-
-            should_replace = (
-                layer_idx in self.target_layer_indices
-            )
+            w = max(1, right - left)
+            h = max(1, bottom - top)
 
             # USER IMAGE INSERT
             if should_replace:
@@ -214,6 +220,9 @@ class MockupEngine:
                     new_a = ImageChops.multiply(aa, mask_box)
                     layer_img = Image.merge("RGBA", (rr, gg, bb, new_a))
 
+        # APPLY PSD LAYER MASK (e.g. for hair overlays or manual masking in the PSD)
+        layer_img = self.apply_psd_layer_mask(layer_img, psd_layer)
+
         # APPLY OPACITY
         if opacity < 1.0:
             layer_img = self.apply_opacity(
@@ -253,6 +262,55 @@ class MockupEngine:
             return None
 
         return search(self.psd)
+
+    # GET PSD LAYER OBJECT
+    def get_psd_layer_object_by_name(self, name):
+
+        def search(container):
+
+            for layer in container:
+
+                if layer.name == name:
+                    return layer
+
+                if layer.is_group():
+
+                    result = search(layer)
+
+                    if result:
+                        return result
+
+            return None
+
+        return search(self.psd)
+
+    # APPLY PSD LAYER MASK
+    def apply_psd_layer_mask(self, layer_img, psd_layer):
+        if not psd_layer:
+            return layer_img
+
+        try:
+            mask = getattr(psd_layer, "mask", None)
+            if mask is None or getattr(mask, "disabled", False):
+                return layer_img
+
+            # Check if mask has topil method and bounding box is valid
+            if hasattr(mask, "topil") and mask.width > 0 and mask.height > 0:
+                mask_img = mask.topil()
+                if mask_img:
+                    bg_color = getattr(mask, "background_color", 255)
+                    # Create canvas-sized mask filled with background color
+                    canvas_mask = Image.new("L", (self.canvas_w, self.canvas_h), bg_color)
+                    canvas_mask.paste(mask_img, (mask.left, mask.top))
+
+                    # Apply to alpha channel
+                    r, g, b, a = layer_img.split()
+                    new_a = ImageChops.multiply(a, canvas_mask)
+                    return Image.merge("RGBA", (r, g, b, new_a))
+        except Exception as e:
+            print(f"Error applying mask for layer {psd_layer.name}: {e}")
+
+        return layer_img
 
     # PLACE IMAGE INTO RECT
     def place_user_image_in_bounds(
@@ -445,7 +503,6 @@ class MockupEngine:
             borderMode=cv2.BORDER_TRANSPARENT,
         )
         return warped
-
     # BLEND MODES
     def apply_blend_mode(
         self,
@@ -454,9 +511,9 @@ class MockupEngine:
         mode
     ):
 
-        mode = str(mode or "normal").lower()
+        mode = str(mode or "normal").lower().strip()
 
-        if mode == "normal" or mode not in ["multiply", "linear burn"]:
+        if mode == "normal" or mode not in ["multiply", "linear burn", "screen", "linear dodge"]:
             background.alpha_composite(foreground)
             return background
 
@@ -466,16 +523,33 @@ class MockupEngine:
         rgb_b = back[:, :, :3]
         rgb_f = front[:, :, :3]
 
+        # For light-blending modes (screen, linear dodge), raw pixel layers copied from the grey/white
+        # background template can introduce a flat grey haze over the design.
+        # We simulate Photoshop's "Blend If" or curves threshold to clear the midtone/shadow haze and keep only highlights.
+        if mode in ["screen", "linear dodge"]:
+            mean_brightness = np.mean(rgb_f)
+            if mean_brightness > 50.0:
+                threshold = mean_brightness
+                denominator = max(1.0, 255.0 - threshold)
+                rgb_f = np.where(rgb_f > threshold, (rgb_f - threshold) * 255.0 / denominator, 0.0)
+
         if mode == "multiply":
             blend_rgb = (rgb_f * rgb_b) / 255.0
-        else:  # linear burn
+        elif mode == "linear burn":
             blend_rgb = np.clip(rgb_f + rgb_b - 255.0, 0, 255)
+        elif mode == "screen":
+            blend_rgb = 255.0 - ((255.0 - rgb_f) * (255.0 - rgb_b)) / 255.0
+        elif mode == "linear dodge":
+            blend_rgb = np.clip(rgb_f + rgb_b, 0, 255)
+        else:
+            blend_rgb = rgb_f
 
         res_rgb = (alpha_f * blend_rgb) + ((1 - alpha_f) * rgb_b)
         alpha_b = back[:, :, 3:4] / 255.0
         res_alpha = (alpha_f + alpha_b * (1 - alpha_f)) * 255.0
         res_arr = np.concatenate([res_rgb, res_alpha], axis=2).astype(np.uint8)
         return Image.fromarray(res_arr)
+
 
     # APPLY OPACITY
     def apply_opacity(
