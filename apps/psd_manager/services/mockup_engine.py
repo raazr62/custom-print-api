@@ -500,7 +500,8 @@ class MockupEngine:
             matrix,
             (canvas_w, canvas_h),
             flags=cv2.INTER_LANCZOS4,
-            borderMode=cv2.BORDER_TRANSPARENT,
+            borderMode=cv2.BORDER_CONSTANT,
+            borderValue=(0, 0, 0, 0),
         )
         return warped
     # BLEND MODES
