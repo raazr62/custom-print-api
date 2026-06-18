@@ -33,7 +33,7 @@ class MockupsView(APIView):
         except Product.DoesNotExist:
             return error(message="Product not found.", errors=None, status_code=404)
 
-        psds = ProductPSD.objects.filter(product_id=product_id, psd_type="preview").order_by('order', 'id')
+        psds = ProductPSD.objects.filter(product_id=product_id, psd_type="mockup").order_by('order', 'id')
 
         items = []
         for psd in psds:
