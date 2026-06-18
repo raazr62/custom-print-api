@@ -33,7 +33,7 @@ class DjangoDefaultClearableFileInput(ClearableFileInput):
 class ProductPSDInline(TabularInline):
     form = ProductPSDAdminForm
     model = ProductPSD
-    extra = 1
+    extra = 0
 
     fields = (
         'psd_name',
