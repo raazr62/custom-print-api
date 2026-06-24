@@ -17,7 +17,7 @@ class Product(models.Model):
 
 class ProductPSD(models.Model):
     product = models.ForeignKey(Product, related_name='psd_files', on_delete=models.CASCADE)
-    psd_name = models.CharField(max_length=255, null=True, blank=True)
+    psd_name = models.CharField(max_length=255, choices=[('front', 'Front'), ('back', 'Back')], null=True, blank=True)
     psd_file = models.FileField(upload_to='psds/', null=True, blank=True, validators=[FileExtensionValidator(allowed_extensions=['psd'])])
     preview_image = models.ImageField(upload_to='psd_previews/', null=True, blank=True)
     public_preview_image = models.ImageField(upload_to='psd_previews/', null=True, blank=True)

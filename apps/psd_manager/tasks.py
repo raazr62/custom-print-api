@@ -69,16 +69,30 @@ def generate_psd_preview_task(psd_id):
         filename = f"psd_preview_{psd_obj.id}_{uuid.uuid4().hex}.png"
         psd_obj.preview_image.save(filename, ContentFile(buffer.read()), save=False)
 
-        # 2) Public preview (object only): hide the red marked (design/mask) overlay layer.
-        # Common template patterns:
-        # - "Rectangle 1" (shape layer)
-        # - "front_surface" (smart-object layer)
-        exclude_names = getattr(
-            settings,
-            "PSD_PUBLIC_PREVIEW_EXCLUDE_LAYER_NAMES",
-            ["Rectangle 1", "front_surface"],
-        )
-        public_preview = composite_psd(psd, exclude_layer_names=list(exclude_names))
+        # 2) Public preview (object only)
+        # Instead of just hiding the design layer (which ruins shadows for white t-shirts and leaves dark backgrounds for black t-shirts),
+        # we generate a "Shading Map" by running the MockupEngine with a solid WHITE image.
+        # This provides a perfectly bright design area with shadows and highlights baked in,
+        # which the frontend can accurately use with `mix-blend-mode: multiply` against the user's canvas.
+        from apps.psd_manager.services.mockup_engine import MockupEngine
+        from PIL import Image
+
+        if psd_obj.mesh_json:
+            white_img = Image.new("RGBA", (1500, 1500), (255, 255, 255, 255))
+            engine = MockupEngine(
+                psd_path=psd_obj.psd_file.path,
+                mesh_json=psd_obj.mesh_json,
+                user_image=white_img
+            )
+            public_preview = engine.generate()
+        else:
+            exclude_names = getattr(
+                settings,
+                "PSD_PUBLIC_PREVIEW_EXCLUDE_LAYER_NAMES",
+                ["Rectangle 1", "front_surface"],
+            )
+            public_preview = composite_psd(psd, exclude_layer_names=list(exclude_names))
+
         if public_preview is not None:
             public_buffer = BytesIO()
             public_preview.save(public_buffer, format="PNG")
