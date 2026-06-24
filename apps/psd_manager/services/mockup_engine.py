@@ -13,9 +13,13 @@ class MockupEngine:
 
         self.mesh_json = mesh_json
 
-        if isinstance(user_image, str):
+        if isinstance(user_image, Image.Image):
+            # Already a PIL Image — use directly
+            img = user_image.convert("RGBA")
+        elif isinstance(user_image, str):
             img = Image.open(user_image).convert("RGBA")
         else:
+            # File-like object (e.g. Django InMemoryUploadedFile)
             img = Image.open(user_image).convert("RGBA")
 
         self.user_img = np.array(img)
