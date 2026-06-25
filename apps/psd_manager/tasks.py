@@ -11,6 +11,37 @@ from django.conf import settings
 from psd_tools import PSDImage
 from .utils.public_psd_preview import composite_psd
 
+
+def _get_public_preview_exclusions(psd_obj, default_names):
+    exclude_names = list(default_names or [])
+
+    mesh_json = psd_obj.mesh_json
+    if isinstance(mesh_json, dict):
+        mesh_json = mesh_json.get("children", [])
+
+    if isinstance(mesh_json, list):
+        for layer in mesh_json:
+            if not isinstance(layer, dict):
+                continue
+            if "placedLayer" not in layer:
+                continue
+
+            name = layer.get("name")
+            if name:
+                exclude_names.append(str(name))
+
+    # Keep order stable while removing duplicates.
+    seen = set()
+    deduped = []
+    for name in exclude_names:
+        normalized = str(name).strip().lower()
+        if not normalized or normalized in seen:
+            continue
+        seen.add(normalized)
+        deduped.append(name)
+
+    return deduped
+
 # Extract Mesh JSON from PSD file
 @shared_task
 def extract_psd_mesh_task(psd_id):
@@ -70,28 +101,16 @@ def generate_psd_preview_task(psd_id):
         psd_obj.preview_image.save(filename, ContentFile(buffer.read()), save=False)
 
         # 2) Public preview (object only)
-        # Instead of just hiding the design layer (which ruins shadows for white t-shirts and leaves dark backgrounds for black t-shirts),
-        # we generate a "Shading Map" by running the MockupEngine with a solid WHITE image.
-        # This provides a perfectly bright design area with shadows and highlights baked in,
-        # which the frontend can accurately use with `mix-blend-mode: multiply` against the user's canvas.
-        from apps.psd_manager.services.mockup_engine import MockupEngine
-        from PIL import Image
-
-        if psd_obj.mesh_json:
-            white_img = Image.new("RGBA", (1500, 1500), (255, 255, 255, 255))
-            engine = MockupEngine(
-                psd_path=psd_obj.psd_file.path,
-                mesh_json=psd_obj.mesh_json,
-                user_image=white_img
-            )
-            public_preview = engine.generate()
-        else:
-            exclude_names = getattr(
-                settings,
-                "PSD_PUBLIC_PREVIEW_EXCLUDE_LAYER_NAMES",
-                ["Rectangle 1", "front_surface"],
-            )
-            public_preview = composite_psd(psd, exclude_layer_names=list(exclude_names))
+        # Exclude the PSD's design/placed layers so the public image shows only the object itself.
+        exclude_names = getattr(
+            settings,
+            "PSD_PUBLIC_PREVIEW_EXCLUDE_LAYER_NAMES",
+            ["Rectangle 1", "front_surface"],
+        )
+        public_preview = composite_psd(
+            psd,
+            exclude_layer_names= _get_public_preview_exclusions(psd_obj, list(exclude_names)),
+        )
 
         if public_preview is not None:
             public_buffer = BytesIO()
