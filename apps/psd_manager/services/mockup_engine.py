@@ -124,8 +124,8 @@ class MockupEngine:
 
             if "placedLayer" in layer:
                 name = str(layer.get("name", "")).lower()
-                # Exclude background, default Layer 0, shadow/highlight overlays, and any duplicate copy layers
-                exclude_keywords = ["background", "layer 0", "copy", "shadow", "highlight"]
+                # Exclude background, default Layer, shadow/highlight overlays
+                exclude_keywords = ["background", "layer", "shadow", "highlight"]
                 if not any(kw in name for kw in exclude_keywords):
                     target_indices.add(i)
 
@@ -153,6 +153,27 @@ class MockupEngine:
             warped_arr = self.run_warp_math(layer_data)
 
             layer_img = Image.fromarray(warped_arr)
+
+            # If the PSD layer has meaningful alpha, use it as a mask (stencil) to keep content inside shape.
+            psd_layer_img = self.get_psd_layer_by_name(name)
+            if psd_layer_img and psd_layer_img.mode == "RGBA":
+                left = layer_data.get("left", 0)
+                top = layer_data.get("top", 0)
+                right = layer_data.get("right", left)
+                bottom = layer_data.get("bottom", top)
+                w = max(1, right - left)
+                h = max(1, bottom - top)
+
+                alpha_mask = np.array(
+                    psd_layer_img.getchannel("A").resize((w, h), Image.Resampling.LANCZOS)
+                )
+                non_zero_ratio = float(np.count_nonzero(alpha_mask)) / float(alpha_mask.size)
+                if non_zero_ratio > 0.02:
+                    full_mask = Image.new("L", (self.canvas_w, self.canvas_h), 0)
+                    full_mask.paste(Image.fromarray(alpha_mask), (left, top))
+                    r, g, b, a = layer_img.split()
+                    new_a = ImageChops.multiply(a, full_mask)
+                    layer_img = Image.merge("RGBA", (r, g, b, new_a))
 
         else:
 
