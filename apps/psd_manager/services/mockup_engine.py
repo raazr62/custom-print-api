@@ -169,6 +169,13 @@ class MockupEngine:
                 )
                 non_zero_ratio = float(np.count_nonzero(alpha_mask)) / float(alpha_mask.size)
                 if non_zero_ratio > 0.02:
+                    # Normalize alpha mask to max 255 using the 90th percentile of active alpha to preserve solid design opacity
+                    active_alphas = alpha_mask[alpha_mask > 0]
+                    if len(active_alphas) > 0:
+                        p90 = max(float(np.percentile(active_alphas, 90)), 30.0)
+                        if p90 < 255:
+                            alpha_mask = np.clip(alpha_mask.astype(np.float32) * (255.0 / p90), 0, 255).astype(np.uint8)
+
                     full_mask = Image.new("L", (self.canvas_w, self.canvas_h), 0)
                     full_mask.paste(Image.fromarray(alpha_mask), (left, top))
                     r, g, b, a = layer_img.split()
@@ -205,6 +212,13 @@ class MockupEngine:
                     )
                     non_zero_ratio = float(np.count_nonzero(alpha_mask)) / float(alpha_mask.size)
                     if non_zero_ratio > 0.02:
+                        # Normalize alpha mask to max 255 using the 90th percentile of active alpha to preserve solid design opacity
+                        active_alphas = alpha_mask[alpha_mask > 0]
+                        if len(active_alphas) > 0:
+                            p90 = max(float(np.percentile(active_alphas, 90)), 30.0)
+                            if p90 < 255:
+                                alpha_mask = np.clip(alpha_mask.astype(np.float32) * (255.0 / p90), 0, 255).astype(np.uint8)
+
                         full_mask = Image.new("L", (self.canvas_w, self.canvas_h), 0)
                         full_mask.paste(Image.fromarray(alpha_mask), (left, top))
                         r, g, b, a = layer_img.split()
