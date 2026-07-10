@@ -23,11 +23,22 @@ def _get_public_preview_exclusions(psd_obj, default_names):
         for layer in mesh_json:
             if not isinstance(layer, dict):
                 continue
-            if "placedLayer" not in layer:
+            
+            name = layer.get("name")
+            if not name:
                 continue
 
-            name = layer.get("name")
-            if name:
+            name_lower = str(name).lower()
+            
+            # Avoid excluding background
+            if "background" in name_lower:
+                continue
+
+            is_placed = "placedLayer" in layer
+            is_overlay = any(kw in name_lower for kw in ["layer", "shadow", "highlight", "overlay"])
+
+            # Overlay excluder
+            if is_placed or is_overlay:
                 exclude_names.append(str(name))
 
     # Keep order stable while removing duplicates.
