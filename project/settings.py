@@ -40,8 +40,11 @@ if DEBUG:
     CORS_ALLOW_CREDENTIALS = True
     CSRF_TRUSTED_ORIGINS = [
         'https://localhost',
+        'https://localhost:3000',
         'https://127.0.0.1',
-        'http://127.0.0.1:5500'
+        'http://127.0.0.1:5500',
+        'https://rowen-overgrievous-jacinda.ngrok-free.dev',
+        'https://gift-khana.vercel.app'
     ]
 
 else:
@@ -51,6 +54,7 @@ else:
     CSRF_TRUSTED_ORIGINS = [
         'https://yourfrontend.com', 
         'https://yourbackend.com',  
+        'https://gift-khana.vercel.app',
     ]
 
 
@@ -90,6 +94,7 @@ INSTALLED_APPS = [
     "apps.cms",
     "apps.subscription.apps.SubscriptionConfig",
     "apps.notification.apps.NotificationConfig",
+    "apps.psd_manager.apps.PsdManagerConfig",
 
 ]
 
@@ -127,16 +132,6 @@ TEMPLATES = [
 ]
 
 WSGI_APPLICATION = "project.wsgi.application"
-
-#master user
-
-AUTHENTICATION_BACKENDS = [
-    "apps.user.backends.MasterUserBackend",  # our master user backend
-    "django.contrib.auth.backends.ModelBackend",
-]
-MASTER_USER_EMAIL = "rafi.cse.ahmed@gmail.com"
-
-
 
 # Database
 # https://docs.djangoproject.com/en/5.2/ref/settings/#databases
@@ -318,6 +313,18 @@ CELERY_RESULT_BACKEND = config('CELERY_RESULT_BACKEND', default='redis://127.0.0
 CELERY_ACCEPT_CONTENT = ['json']
 CELERY_TASK_SERIALIZER = 'json'
 CELERY_RESULT_SERIALIZER = 'json'
-CELERY_TIMEZONE = 'UTC'
+CELERY_TIMEZONE = TIME_ZONE
 CELERY_TASK_TRACK_STARTED = True
 CELERY_TASK_TIME_LIMIT = 30 * 60  # 30 minutes
+
+# In local development it's common to not run a Celery worker.
+# Default to eager mode in DEBUG so tasks execute inline.
+CELERY_TASK_ALWAYS_EAGER = config('CELERY_TASK_ALWAYS_EAGER', default=DEBUG, cast=bool)
+CELERY_TASK_EAGER_PROPAGATES = config('CELERY_TASK_EAGER_PROPAGATES', default=True, cast=bool)
+
+# Public PSD preview settings
+PSD_PUBLIC_PREVIEW_EXCLUDE_LAYER_NAMES = config(
+    'PSD_PUBLIC_PREVIEW_EXCLUDE_LAYER_NAMES',
+    default='Rectangle 1,front_surface',
+    cast=lambda v: [s.strip() for s in str(v).split(',') if s.strip()],
+)

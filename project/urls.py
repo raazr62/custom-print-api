@@ -28,6 +28,8 @@ urlpatterns = [
     path('api/', include('apps.social_auth.urls')),
     path('api/', include('apps.subscription.urls')),
     path('api/', include('apps.notification.urls')),
+    path('api/', include('apps.cms.urls')),
+    path('api/', include('apps.psd_manager.urls')),
 ]
 
 if settings.DEBUG:
