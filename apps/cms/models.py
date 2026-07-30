@@ -7,6 +7,7 @@ class Page(models.Model):
         TERMS_AND_CONDITIONS = 'terms_and_conditions', 'Terms and Conditions'
         COOKIE_POLICY = 'cookie_policy', 'Cookie Policy'
         IMPRINT = 'imprint', 'Imprint'
+        USER_AGREEMENT = 'user_agreement', 'User Agreement'
 
     title = models.CharField(max_length=255)
     slug = models.SlugField(unique=True, blank=True)
