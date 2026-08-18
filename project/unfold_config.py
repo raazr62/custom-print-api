@@ -65,6 +65,30 @@ def get_unfold_settings():
                     ],
                 },
                 {
+                    "title": _("Products Uploader"),
+                    "separator": True,
+                    "collapsible": True,
+                    "items": [
+                        {
+                            "title": _("Products"),
+                            "icon": "image",
+                            "link": reverse_lazy("admin:product_management_productcategory_changelist"),
+                        },
+                    ],
+                },
+                {
+                    "title": _("PSD Uploader"),
+                    "separator": True,
+                    "collapsible": True,
+                    "items": [
+                        {
+                            "title": _("PSDs"),
+                            "icon": "image",
+                            "link": reverse_lazy("admin:psd_manager_product_changelist"),
+                        },
+                    ],
+                },
+                {
                     "title": _("System Setting"),
                     "separator": True,
                     "collapsible": True,
@@ -140,18 +164,6 @@ def get_unfold_settings():
                         },
                     ],
                 },
-                {
-                    "title": _("PSD Uploader"),
-                    "separator": True,
-                    "collapsible": True,
-                    "items": [
-                        {
-                            "title": _("PSDs"),
-                            "icon": "image",
-                            "link": reverse_lazy("admin:psd_manager_product_changelist"),
-                        },
-                    ],
-                }
             ],
         },
     }

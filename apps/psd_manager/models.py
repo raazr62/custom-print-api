@@ -1,7 +1,9 @@
 from django.db import models
 from django.core.validators import FileExtensionValidator
+from apps.product_management.models import ProductCategory
 
 class Product(models.Model):
+    category = models.ForeignKey(ProductCategory, related_name='products', on_delete=models.CASCADE, null=True, blank=True)
     name = models.CharField(max_length=255, null=True, blank=True)
     description = models.CharField(max_length=255, null=True, blank=True)
     thumbnail = models.ImageField(upload_to='thumbnails/', null=True, blank=True)
