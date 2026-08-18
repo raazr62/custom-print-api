@@ -98,3 +98,4 @@ class ProductAdmin(ModelAdmin):
 
     def thumbnail_Preview(self, obj):
         return admin_image_preview(obj, 'thumbnail', height=70, rounded=False)
+
