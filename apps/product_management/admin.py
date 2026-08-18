@@ -47,6 +47,11 @@ class MultipleFileField(forms.FileField):
 
 
 class ProductInlineForm(forms.ModelForm):
+    thumbnail = forms.ImageField(
+        widget=forms.FileInput(attrs={"accept": "image/*"}),
+        required=False,
+        label="Thumbnail"
+    )
     product_images_upload = MultipleFileField(
         required=False,
         label="Upload Images (Select multiple)",
@@ -66,8 +71,58 @@ class ProductAdmin(TabularInline):
     model = Product
     form = ProductInlineForm
     extra = 0
-    fields = ("name", "description", "thumbnail", "price", "order", "product_images_upload", "add_picture")
-    readonly_fields = ("add_picture",)
+    fields = ("name", "description", "thumbnail", "thumbnail_preview", "price", "order", "product_images_upload", "add_picture")
+    readonly_fields = ("thumbnail_preview", "add_picture")
+
+    @admin.display(description="Thumbnail Preview")
+    def thumbnail_preview(self, obj):
+        if not obj or not obj.pk or not obj.thumbnail:
+            return mark_safe('<span style="font-size:11px;color:#9ca3af;">No thumbnail</span>')
+
+        try:
+            url = obj.thumbnail.url
+        except Exception:
+            return mark_safe('<span style="font-size:11px;color:#9ca3af;">No thumbnail</span>')
+
+        delete_script = f"""
+        <script>
+        if (typeof window.clearProductThumbnail !== 'function') {{
+            window.clearProductThumbnail = function(event, productId) {{
+                event.preventDefault();
+                event.stopPropagation();
+
+                var wrapper = document.getElementById('product-thumb-wrapper-' + productId);
+                if (wrapper) {{
+                    wrapper.style.display = 'none';
+                }}
+
+                var hiddenInput = document.getElementById('clear_thumbnail_' + productId);
+                if (!hiddenInput) {{
+                    hiddenInput = document.querySelector('input[name="clear_thumbnail_' + productId + '"]');
+                }}
+                if (hiddenInput) {{
+                    hiddenInput.value = '1';
+                }}
+                return false;
+            }};
+        }}
+        </script>
+        <input type="hidden" name="clear_thumbnail_{obj.pk}" id="clear_thumbnail_{obj.pk}" value="0" />
+        """
+
+        thumb_html = (
+            f'<div id="product-thumb-wrapper-{obj.pk}" style="position:relative;display:inline-block;margin:2px 0;transition:all 0.2s ease;">'
+            f'<img src="{url}" style="width:40px;height:40px;object-fit:cover;border-radius:6px;border:1px solid rgba(156,163,175,0.4);" />'
+            f'<button type="button" title="Remove thumbnail on save" '
+            f'onclick="return clearProductThumbnail(event, {obj.pk});" '
+            f'style="position:absolute;top:-5px;right:-5px;background:#ef4444;color:#ffffff;border-radius:50%;width:16px;height:16px;display:flex;align-items:center;justify-content:center;font-size:11px;font-weight:bold;line-height:1;border:none;cursor:pointer;box-shadow:0 1px 3px rgba(0,0,0,0.3);transition:transform 0.15s ease;" '
+            f'onmouseover="this.style.transform=\'scale(1.25)\'" onmouseout="this.style.transform=\'scale(1)\'">'
+            f'&times;'
+            f'</button>'
+            f'</div>'
+        )
+
+        return mark_safe(f"{delete_script}{thumb_html}")
 
     @admin.display(description="Attached Images")
     def add_picture(self, obj):
@@ -254,7 +309,20 @@ class ProductCategoryAdmin(ModelAdmin):
     def save_formset(self, request, form, formset, change):
         instances = formset.save()
 
-        # 1. Delete staged images across all posted delete_image_ids_<pk> fields
+        # 1. Clear staged product thumbnails
+        for key, value in request.POST.items():
+            if key.startswith("clear_thumbnail_") and value == "1":
+                try:
+                    prod_id = int(key.replace("clear_thumbnail_", ""))
+                    p = Product.objects.filter(pk=prod_id).first()
+                    if p and p.thumbnail:
+                        p.thumbnail.delete(save=False)
+                        p.thumbnail = None
+                        p.save(update_fields=["thumbnail"])
+                except Exception:
+                    pass
+
+        # 2. Delete staged ProductImage objects across all posted delete_image_ids_<pk> fields
         for key, value in request.POST.items():
             if key.startswith("delete_image_ids_") and value:
                 try:
@@ -265,7 +333,7 @@ class ProductCategoryAdmin(ModelAdmin):
                 except Exception:
                     pass
 
-        # 2. Upload new multi-file images
+        # 3. Upload new multi-file images
         for f in formset.forms:
             if f.instance and f.instance.pk:
                 uploaded_files = request.FILES.getlist(f.add_prefix("product_images_upload"))
