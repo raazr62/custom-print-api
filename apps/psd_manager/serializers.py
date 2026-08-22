@@ -11,6 +11,7 @@ class ProductSerializer(serializers.ModelSerializer):
             'id',
             'name',
             'thumbnail',
+            'price',
         ]
 
     def get_thumbnail(self, obj):

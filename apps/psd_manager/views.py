@@ -8,20 +8,53 @@ from rest_framework.permissions import IsAuthenticated, AllowAny
 from .utils.extract_psd_shape import extract_shapes
 from .serializers import ProductSerializer
 from .services.mockup_engine import MockupEngine
-
+from apps.product_management.serializers import ProductCategorySerializer
+from apps.product_management.models import ProductCategory
 
 # All Products 
 class ProductsView(APIView):
     permission_classes = [AllowAny]
-
+    
     def get(self, request):
-        try:
-            product = Product.objects.all()
-            serializer = ProductSerializer(product, many=True, context={"request": request})
-            return success(data=serializer.data, message="Products retrieved successfully.", status_code=200)
-        
-        except Exception as e:
-            return error(message=str(e), errors=None, status_code=500)
+        category = request.query_params.get("category")
+
+        if category:
+            try:
+                category_obj = ProductCategory.objects.get(
+                    product_category=category
+                )
+            except ProductCategory.DoesNotExist:
+                return error(
+                    message="Product category not found.",
+                    errors=None,
+                    status_code=404
+                )
+
+            serializer = ProductCategorySerializer(
+                category_obj,
+                context={"request": request}
+            )
+
+            return success(
+                data=serializer.data,
+                message="Products retrieved successfully.",
+                status_code=200
+            )
+
+        else:
+            categories = ProductCategory.objects.all()
+
+            serializer = ProductCategorySerializer(
+                categories,
+                many=True,
+                context={"request": request}
+            )
+
+            return success(
+                data=serializer.data,
+                message="Products retrieved successfully.",
+                status_code=200
+            )
 
 # All PSDs & Filter with type (mockup, preview)
 class PSDsView(APIView):
