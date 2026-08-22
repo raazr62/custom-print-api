@@ -30,6 +30,7 @@ urlpatterns = [
     path('api/', include('apps.notification.urls')),
     path('api/', include('apps.cms.urls')),
     path('api/', include('apps.psd_manager.urls')),
+    path('api/', include('apps.product_management.urls')),
 ]
 
 if settings.DEBUG:
