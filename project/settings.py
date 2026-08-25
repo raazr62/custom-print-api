@@ -96,7 +96,7 @@ INSTALLED_APPS = [
     "apps.notification.apps.NotificationConfig",
     "apps.psd_manager.apps.PsdManagerConfig",
     "apps.product_management",
-
+    "apps.order_management.apps.OrderManagementConfig",
 ]
 
 MIDDLEWARE = [
