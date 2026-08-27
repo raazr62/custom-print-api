@@ -30,7 +30,21 @@ class CartItem(models.Model):
     cart = models.ForeignKey(Cart, related_name='items', on_delete=models.CASCADE)
     product = models.ForeignKey(Product, on_delete=models.CASCADE, related_name='cart_items')
     quantity = models.PositiveIntegerField(default=1)
+    
+    # Size and measurement specifications
+    size = models.CharField(max_length=50, null=True, blank=True)
+    measurements = models.JSONField(null=True, blank=True)
+
+    # User provided source images
+    user_front_image = models.ImageField(upload_to='cart_user_images/', null=True, blank=True)
+    user_back_image = models.ImageField(upload_to='cart_user_images/', null=True, blank=True)
+
+    # Generated customized mockup images
     customized_image = models.ImageField(upload_to='cart_customized_images/', null=True, blank=True)
+    customized_front_image = models.ImageField(upload_to='cart_customized_images/', null=True, blank=True)
+    customized_back_image = models.ImageField(upload_to='cart_customized_images/', null=True, blank=True)
+    generated_images = models.JSONField(default=list, blank=True, null=True)
+
     custom_details = models.JSONField(null=True, blank=True)
     price = models.DecimalField(max_digits=10, decimal_places=2, null=True, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
@@ -91,7 +105,21 @@ class OrderItem(models.Model):
     product_name = models.CharField(max_length=255, null=True, blank=True)
     quantity = models.PositiveIntegerField(default=1)
     price = models.DecimalField(max_digits=10, decimal_places=2)
+
+    # Size and measurement specifications
+    size = models.CharField(max_length=50, null=True, blank=True)
+    measurements = models.JSONField(null=True, blank=True)
+
+    # User provided source images
+    user_front_image = models.ImageField(upload_to='order_user_images/', null=True, blank=True)
+    user_back_image = models.ImageField(upload_to='order_user_images/', null=True, blank=True)
+
+    # Generated customized mockup images
     customized_image = models.ImageField(upload_to='order_customized_images/', null=True, blank=True)
+    customized_front_image = models.ImageField(upload_to='order_customized_images/', null=True, blank=True)
+    customized_back_image = models.ImageField(upload_to='order_customized_images/', null=True, blank=True)
+    generated_images = models.JSONField(default=list, blank=True, null=True)
+
     custom_details = models.JSONField(null=True, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
