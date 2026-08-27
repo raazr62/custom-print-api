@@ -84,7 +84,7 @@ def get_unfold_settings():
                         {
                             "title": _("PSDs"),
                             "icon": "image",
-                            "link": reverse_lazy("admin:psd_manager_product_changelist"),
+                            "link": reverse_lazy("admin:psd_management_product_changelist"),
                         },
                     ],
                 },

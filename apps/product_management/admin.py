@@ -7,7 +7,7 @@ from django.shortcuts import render
 from django.urls import path, reverse
 from django.utils.html import format_html
 from django.utils.safestring import mark_safe
-from apps.psd_manager.models import Product
+from apps.psd_management.models import Product
 from unfold.admin import ModelAdmin, TabularInline
 from .models import ProductCategory, ProductImage
 from apps.utils.helpers import admin_image_preview

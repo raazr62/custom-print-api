@@ -6,7 +6,7 @@ from django.db import migrations, models
 class Migration(migrations.Migration):
 
     dependencies = [
-        ('psd_manager', '0001_initial'),
+        ('psd_management', '0001_initial'),
     ]
 
     operations = [
