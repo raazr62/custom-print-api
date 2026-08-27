@@ -1,6 +1,6 @@
 from celery import shared_task
 from .models import ProductPSD
-from apps.psd_manager.services.psd_mesh_service import extract_psd_to_json
+from apps.psd_management.services.psd_mesh_service import extract_psd_to_json
 import json
 import uuid
 import os

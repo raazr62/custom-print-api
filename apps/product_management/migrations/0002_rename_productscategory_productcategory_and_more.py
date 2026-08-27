@@ -7,7 +7,7 @@ class Migration(migrations.Migration):
 
     dependencies = [
         ('product_management', '0001_initial'),
-        ('psd_manager', '0007_product_category'),
+        ('psd_management', '0007_product_category'),
     ]
 
     operations = [

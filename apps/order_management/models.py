@@ -1,7 +1,7 @@
 import uuid
 from django.db import models
 from django.conf import settings
-from apps.psd_manager.models import Product
+from apps.psd_management.models import Product
 
 
 class Cart(models.Model):

@@ -1,7 +1,7 @@
 from rest_framework import serializers
 from .models import ProductCategory
-from apps.psd_manager.models import Product
-from apps.psd_manager.serializers import ProductSerializer
+from apps.psd_management.models import Product
+from apps.psd_management.serializers import ProductSerializer
 
 # ProductCategory Serializer
 class ProductCategorySerializer(serializers.ModelSerializer):

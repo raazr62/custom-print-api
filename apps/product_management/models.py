@@ -21,11 +21,11 @@ class ProductCategory(models.Model):
     def __str__(self):
         return self.title
 
-# Product table in psd_manager app will have a foreign key to this ProductCategory model.
+# Product table in psd_management app will have a foreign key to this ProductCategory model.
 
 # Product Image
 class ProductImage(models.Model):
-    product = models.ForeignKey('psd_manager.Product', related_name='product_images', on_delete=models.CASCADE)
+    product = models.ForeignKey('psd_management.Product', related_name='product_images', on_delete=models.CASCADE)
     image = models.ImageField(upload_to='product_images/', null=True, blank=True)
     order = models.PositiveIntegerField(default=1)
     created_at = models.DateTimeField(auto_now_add=True)

@@ -2,7 +2,7 @@ import os
 from django.core.files.base import ContentFile
 from django.conf import settings
 from rest_framework import serializers
-from apps.psd_manager.models import Product
+from apps.psd_management.models import Product
 from .models import Cart, CartItem, Order, OrderItem
 
 

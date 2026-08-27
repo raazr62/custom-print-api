@@ -29,7 +29,7 @@ urlpatterns = [
     path('api/', include('apps.subscription.urls')),
     path('api/', include('apps.notification.urls')),
     path('api/', include('apps.cms.urls')),
-    path('api/', include('apps.psd_manager.urls')),
+    path('api/', include('apps.psd_management.urls')),
     path('api/', include('apps.product_management.urls')),
     path('api/', include('apps.order_management.urls')),
 ]

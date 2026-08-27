@@ -34,7 +34,7 @@ class Migration(migrations.Migration):
                 ('mesh_json', models.JSONField(blank=True, null=True)),
                 ('uploaded_at', models.DateTimeField(auto_now_add=True)),
                 ('updated_at', models.DateTimeField(auto_now=True)),
-                ('product', models.ForeignKey(on_delete=django.db.models.deletion.CASCADE, related_name='psd_files', to='psd_manager.product')),
+                ('product', models.ForeignKey(on_delete=django.db.models.deletion.CASCADE, related_name='psd_files', to='psd_management.product')),
             ],
         ),
     ]
