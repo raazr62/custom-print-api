@@ -97,6 +97,7 @@ INSTALLED_APPS = [
     "apps.psd_management.apps.PsdManagementConfig",
     "apps.product_management",
     "apps.order_management.apps.OrderManagementConfig",
+    "apps.payment_management.apps.PaymentManagementConfig",
 ]
 
 MIDDLEWARE = [

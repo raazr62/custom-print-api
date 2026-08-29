@@ -32,6 +32,7 @@ urlpatterns = [
     path('api/', include('apps.psd_management.urls')),
     path('api/', include('apps.product_management.urls')),
     path('api/', include('apps.order_management.urls')),
+    path('api/', include('apps.payment_management.urls')),
 ]
 
 if settings.DEBUG:
