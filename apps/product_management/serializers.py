@@ -3,6 +3,19 @@ from .models import ProductCategory
 from apps.psd_management.models import Product
 from apps.psd_management.serializers import ProductSerializer
 
+
+def get_absolute_media_url(image_field, request):
+    if not image_field:
+        return None
+    try:
+        url = image_field.url
+        if request:
+            return request.build_absolute_uri(url)
+        return url
+    except Exception:
+        return None
+
+
 # ProductCategory Serializer
 class ProductCategorySerializer(serializers.ModelSerializer):
     products = serializers.SerializerMethodField()
@@ -22,3 +35,18 @@ class ProductCategorySerializer(serializers.ModelSerializer):
         serializer = ProductSerializer(products, many=True, context=self.context)
         return serializer.data
 
+
+class TopSellingProductSerializer(serializers.ModelSerializer):
+    thumbnail = serializers.SerializerMethodField()
+
+    class Meta:
+        model = Product
+        fields = [
+            'id',
+            'name',
+            'thumbnail',
+            'price'
+        ]
+
+    def get_thumbnail(self, obj):
+        return get_absolute_media_url(obj.thumbnail, self.context.get('request'))

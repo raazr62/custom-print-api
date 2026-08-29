@@ -1,6 +1,9 @@
+from django.db.models import Sum
+from django.db.models.functions import Coalesce
 from rest_framework.views import APIView
 from rest_framework.permissions import AllowAny, IsAuthenticated
 from apps.utils.helpers import success, error
+from apps.psd_management.models import Product
 from .models import Cart, CartItem, Order, OrderItem
 from .serializers import (
     CartSerializer,
@@ -39,21 +42,20 @@ class AddToCartView(APIView):
     permission_classes = [IsAuthenticated]
 
     def post(self, request):
-        serializer = AddToCartSerializer(data=request.data)
+        serializer = AddToCartSerializer(data=request.data, context={'request': request})
         if not serializer.is_valid():
             return error(
-                message="Invalid cart data.",
+                message="Failed to add item to cart.",
                 errors=serializer.errors,
                 status_code=400
             )
 
-        cart = get_or_create_cart(request)
-        cart_item = serializer.save(cart=cart)
+        cart_item = serializer.save()
         item_serializer = CartItemSerializer(cart_item, context={'request': request})
 
         return success(
             data=item_serializer.data,
-            message="Customized item added to cart successfully.",
+            message="Item added to cart successfully.",
             status_code=201
         )
 
@@ -74,11 +76,11 @@ class CartItemDetailView(APIView):
                 quantity = int(quantity)
                 if quantity <= 0:
                     cart_item.delete()
-                    return success(data=None, message="Item removed from cart.", status_code=200)
+                    return success(data=None, message="Cart item removed.", status_code=200)
                 cart_item.quantity = quantity
                 cart_item.save()
             except ValueError:
-                return error(message="Quantity must be an integer.", errors=None, status_code=400)
+                return error(message="Invalid quantity value.", errors=None, status_code=400)
 
         serializer = CartItemSerializer(cart_item, context={'request': request})
         return success(data=serializer.data, message="Cart item updated successfully.", status_code=200)
@@ -88,7 +90,7 @@ class CartItemDetailView(APIView):
         try:
             cart_item = CartItem.objects.get(id=item_id, cart=cart)
             cart_item.delete()
-            return success(data=None, message="Item removed from cart.", status_code=200)
+            return success(data=None, message="Cart item removed successfully.", status_code=200)
         except CartItem.DoesNotExist:
             return error(message="Cart item not found.", errors=None, status_code=404)
 
@@ -101,16 +103,16 @@ class CheckoutView(APIView):
         if not cart.items.exists():
             return error(message="Your cart is empty.", errors=None, status_code=400)
 
-        serializer = CheckoutSerializer(data=request.data)
+        serializer = CheckoutSerializer(data=request.data, context={'request': request, 'cart': cart})
         if not serializer.is_valid():
-            return error(message="Invalid checkout data.", errors=serializer.errors, status_code=400)
+            return error(message="Checkout failed due to invalid data.", errors=serializer.errors, status_code=400)
 
-        order = serializer.create_order(cart=cart, user=request.user)
+        order = serializer.save()
         order_serializer = OrderSerializer(order, context={'request': request})
 
         return success(
             data=order_serializer.data,
-            message="Order placed successfully.",
+            message="Order created successfully.",
             status_code=201
         )
 
