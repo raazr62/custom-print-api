@@ -23,7 +23,7 @@ def get_or_create_cart(request):
 
 
 class CartView(APIView):
-    permission_classes = [AllowAny]
+    permission_classes = [IsAuthenticated]
 
     def get(self, request):
         cart = get_or_create_cart(request)
@@ -36,7 +36,7 @@ class CartView(APIView):
 
 
 class AddToCartView(APIView):
-    permission_classes = [AllowAny]
+    permission_classes = [IsAuthenticated]
 
     def post(self, request):
         serializer = AddToCartSerializer(data=request.data)
@@ -59,7 +59,7 @@ class AddToCartView(APIView):
 
 
 class CartItemDetailView(APIView):
-    permission_classes = [AllowAny]
+    permission_classes = [IsAuthenticated]
 
     def patch(self, request, item_id):
         cart = get_or_create_cart(request)
@@ -94,7 +94,7 @@ class CartItemDetailView(APIView):
 
 
 class CheckoutView(APIView):
-    permission_classes = [AllowAny]
+    permission_classes = [IsAuthenticated]
 
     def post(self, request):
         cart = get_or_create_cart(request)
@@ -116,7 +116,7 @@ class CheckoutView(APIView):
 
 
 class OrderListView(APIView):
-    permission_classes = [AllowAny]
+    permission_classes = [IsAuthenticated]
 
     def get(self, request):
         if request.user and request.user.is_authenticated:
@@ -129,7 +129,7 @@ class OrderListView(APIView):
 
 
 class OrderDetailView(APIView):
-    permission_classes = [AllowAny]
+    permission_classes = [IsAuthenticated]
 
     def get(self, request, order_id):
         try:
