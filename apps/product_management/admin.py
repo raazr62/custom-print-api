@@ -71,7 +71,7 @@ class ProductAdmin(TabularInline):
     model = Product
     form = ProductInlineForm
     extra = 0
-    fields = ("name", "description", "thumbnail", "thumbnail_preview", "price", "order", "product_images_upload", "add_picture")
+    fields = ("name", "description", "thumbnail", "thumbnail_preview", "price", "is_top_selling", "order", "product_images_upload", "add_picture")
     readonly_fields = ("thumbnail_preview", "add_picture")
 
     @admin.display(description="Thumbnail Preview")

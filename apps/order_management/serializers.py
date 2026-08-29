@@ -286,3 +286,4 @@ class CheckoutSerializer(serializers.Serializer):
         cart_items.delete()
 
         return order
+
