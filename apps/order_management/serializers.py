@@ -245,7 +245,15 @@ class CheckoutSerializer(serializers.Serializer):
     shipping_address = serializers.CharField(required=False, allow_blank=True)
     notes = serializers.CharField(required=False, allow_blank=True)
 
+    def save(self, cart=None, user=None, **kwargs):
+        cart = cart or kwargs.get('cart') or self.context.get('cart')
+        user = user or kwargs.get('user') or (self.context.get('request').user if self.context.get('request') else None)
+        return self.create_order(cart=cart, user=user)
+
     def create_order(self, cart, user=None):
+        if not cart:
+            raise serializers.ValidationError("Cart is required for checkout.")
+
         cart_items = cart.items.all()
         if not cart_items.exists():
             raise serializers.ValidationError("Cannot checkout with an empty cart.")
