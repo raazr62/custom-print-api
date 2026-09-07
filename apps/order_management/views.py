@@ -42,7 +42,8 @@ class AddToCartView(APIView):
     permission_classes = [IsAuthenticated]
 
     def post(self, request):
-        serializer = AddToCartSerializer(data=request.data, context={'request': request})
+        cart = get_or_create_cart(request)
+        serializer = AddToCartSerializer(data=request.data, context={'request': request, 'cart': cart})
         if not serializer.is_valid():
             return error(
                 message="Failed to add item to cart.",
@@ -50,7 +51,7 @@ class AddToCartView(APIView):
                 status_code=400
             )
 
-        cart_item = serializer.save()
+        cart_item = serializer.save(cart=cart)
         item_serializer = CartItemSerializer(cart_item, context={'request': request})
 
         return success(
