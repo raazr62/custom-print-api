@@ -2,7 +2,7 @@ from django.db import transaction
 from django.db.models.signals import post_save
 from django.dispatch import receiver
 from .models import ProductPSD
-from apps.psd_manager.tasks import extract_psd_mesh_task, generate_psd_preview_task
+from apps.psd_management.tasks import extract_psd_mesh_task, generate_psd_preview_task
 
 @receiver(post_save, sender=ProductPSD)
 def trigger_mesh_extraction(sender, instance, created, **kwargs):

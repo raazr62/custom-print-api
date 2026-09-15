@@ -1,0 +1,410 @@
+import os
+from django.core.files.base import ContentFile
+from django.conf import settings
+from rest_framework import serializers
+from apps.psd_management.models import Product
+from .models import Cart, CartItem, Order, OrderItem
+
+
+def get_absolute_media_url(image_field, request):
+    if not image_field:
+        return None
+    try:
+        url = image_field.url
+        if request:
+            return request.build_absolute_uri(url)
+        return url
+    except Exception:
+        return None
+
+
+def copy_image_field(source_field, target_field):
+    if source_field:
+        try:
+            filename = os.path.basename(source_field.name)
+            source_field.open('rb')
+            target_field.save(filename, ContentFile(source_field.read()), save=False)
+            source_field.close()
+        except Exception:
+            pass
+
+
+def process_image_input(image_field, file_input=None, path_input=None):
+    if file_input:
+        image_field.save(file_input.name, file_input, save=False)
+    elif path_input:
+        cleaned_path = path_input.split('/media/')[-1]
+        full_path = os.path.join(settings.MEDIA_ROOT, cleaned_path.lstrip('/'))
+        if os.path.exists(full_path):
+            with open(full_path, 'rb') as f:
+                filename = os.path.basename(full_path)
+                image_field.save(filename, ContentFile(f.read()), save=False)
+
+
+class FlexibleJSONField(serializers.JSONField):
+    def to_internal_value(self, data):
+        if data is None:
+            return data
+        if isinstance(data, str):
+            data = data.strip()
+            if not data:
+                return []
+            try:
+                import json
+                return json.loads(data)
+            except Exception:
+                return [data]
+        return super().to_internal_value(data)
+
+
+class SimpleProductSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = Product
+        fields = ['id', 'name', 'price', 'thumbnail']
+
+
+class CartItemSerializer(serializers.ModelSerializer):
+    product = SimpleProductSerializer(read_only=True)
+    customized_image_url = serializers.SerializerMethodField()
+    customized_front_image_url = serializers.SerializerMethodField()
+    customized_back_image_url = serializers.SerializerMethodField()
+    user_front_image_url = serializers.SerializerMethodField()
+    user_back_image_url = serializers.SerializerMethodField()
+    generated_images = serializers.SerializerMethodField()
+    subtotal = serializers.DecimalField(max_digits=10, decimal_places=2, read_only=True)
+
+    class Meta:
+        model = CartItem
+        fields = [
+            'id',
+            'product',
+            'quantity',
+            'price',
+            'size',
+            'measurements',
+            'user_front_image',
+            'user_front_image_url',
+            'user_back_image',
+            'user_back_image_url',
+            'customized_image',
+            'customized_image_url',
+            'customized_front_image',
+            'customized_front_image_url',
+            'customized_back_image',
+            'customized_back_image_url',
+            'generated_images',
+            'custom_details',
+            'subtotal',
+            'created_at'
+        ]
+
+    def get_customized_image_url(self, obj):
+        return get_absolute_media_url(obj.customized_image, self.context.get('request'))
+
+    def get_customized_front_image_url(self, obj):
+        return get_absolute_media_url(obj.customized_front_image, self.context.get('request'))
+
+    def get_customized_back_image_url(self, obj):
+        return get_absolute_media_url(obj.customized_back_image, self.context.get('request'))
+
+    def get_user_front_image_url(self, obj):
+        return get_absolute_media_url(obj.user_front_image, self.context.get('request'))
+
+    def get_user_back_image_url(self, obj):
+        return get_absolute_media_url(obj.user_back_image, self.context.get('request'))
+
+    def get_generated_images(self, obj):
+        request = self.context.get('request')
+        raw_images = obj.generated_images
+        result = []
+
+        if isinstance(raw_images, list) and raw_images:
+            for img in raw_images:
+                if isinstance(img, str) and img:
+                    if request and img.startswith('/'):
+                        result.append(request.build_absolute_uri(img))
+                    else:
+                        result.append(img)
+                elif isinstance(img, (dict, list)):
+                    result.append(img)
+            return result
+        elif isinstance(raw_images, str) and raw_images:
+            if request and raw_images.startswith('/'):
+                return [request.build_absolute_uri(raw_images)]
+            return [raw_images]
+
+        fallback_urls = []
+        for img_field in [obj.customized_front_image, obj.customized_back_image, obj.customized_image]:
+            url = get_absolute_media_url(img_field, request)
+            if url and url not in fallback_urls:
+                fallback_urls.append(url)
+
+        return fallback_urls
+
+
+class CartSerializer(serializers.ModelSerializer):
+    items = CartItemSerializer(many=True, read_only=True)
+    total_price = serializers.DecimalField(max_digits=10, decimal_places=2, read_only=True)
+
+    class Meta:
+        model = Cart
+        fields = ['id', 'user', 'session_key', 'items', 'total_price', 'created_at', 'updated_at']
+
+
+class AddToCartSerializer(serializers.Serializer):
+    product_id = serializers.IntegerField()
+    quantity = serializers.IntegerField(default=1, min_value=1)
+    
+    size = serializers.CharField(required=False, allow_blank=True, allow_null=True)
+    measurements = FlexibleJSONField(required=False, allow_null=True)
+
+    user_front_image = serializers.ImageField(required=False, allow_null=True)
+    user_back_image = serializers.ImageField(required=False, allow_null=True)
+
+    customized_image = serializers.ImageField(required=False, allow_null=True)
+    customized_front_image = serializers.ImageField(required=False, allow_null=True)
+    customized_back_image = serializers.ImageField(required=False, allow_null=True)
+
+    generated_image_path = serializers.CharField(required=False, allow_blank=True, allow_null=True)
+    generated_front_image_path = serializers.CharField(required=False, allow_blank=True, allow_null=True)
+    generated_back_image_path = serializers.CharField(required=False, allow_blank=True, allow_null=True)
+
+    generated_images = FlexibleJSONField(required=False, allow_null=True)
+    custom_details = FlexibleJSONField(required=False, allow_null=True)
+
+    def validate_product_id(self, value):
+        if not Product.objects.filter(id=value).exists():
+            raise serializers.ValidationError("Product with this ID does not exist.")
+        return value
+
+    def validate_generated_images(self, value):
+        if value is None:
+            return value
+        if isinstance(value, str):
+            value = value.strip()
+            if not value:
+                return []
+            try:
+                import json
+                parsed = json.loads(value)
+                return parsed
+            except Exception:
+                return [value]
+        return value
+
+    def save(self, cart):
+        vdata = self.validated_data
+        product = Product.objects.get(id=vdata['product_id'])
+        unit_price = product.price or 0.00
+
+        gen_imgs = vdata.get('generated_images')
+        if isinstance(gen_imgs, str):
+            gen_imgs = [gen_imgs]
+        elif not gen_imgs and not isinstance(gen_imgs, list):
+            gen_imgs = []
+
+        if not gen_imgs:
+            paths = [
+                vdata.get('generated_front_image_path'),
+                vdata.get('generated_back_image_path'),
+                vdata.get('generated_image_path')
+            ]
+            gen_imgs = [p for p in paths if p]
+
+        cart_item = CartItem(
+            cart=cart,
+            product=product,
+            quantity=vdata['quantity'],
+            price=unit_price,
+            size=vdata.get('size'),
+            measurements=vdata.get('measurements'),
+            generated_images=gen_imgs,
+            custom_details=vdata.get('custom_details')
+        )
+
+        # Process user source images
+        process_image_input(cart_item.user_front_image, file_input=vdata.get('user_front_image'))
+        process_image_input(cart_item.user_back_image, file_input=vdata.get('user_back_image'))
+
+        # Process customized mockup images
+        process_image_input(
+            cart_item.customized_image,
+            file_input=vdata.get('customized_image'),
+            path_input=vdata.get('generated_image_path')
+        )
+        process_image_input(
+            cart_item.customized_front_image,
+            file_input=vdata.get('customized_front_image'),
+            path_input=vdata.get('generated_front_image_path') or vdata.get('generated_image_path')
+        )
+        process_image_input(
+            cart_item.customized_back_image,
+            file_input=vdata.get('customized_back_image'),
+            path_input=vdata.get('generated_back_image_path')
+        )
+
+        if not cart_item.generated_images:
+            fallback = []
+            if cart_item.customized_front_image:
+                fallback.append(cart_item.customized_front_image.url)
+            if cart_item.customized_back_image:
+                fallback.append(cart_item.customized_back_image.url)
+            if cart_item.customized_image and not cart_item.customized_front_image:
+                fallback.append(cart_item.customized_image.url)
+            cart_item.generated_images = fallback
+
+        cart_item.save()
+        return cart_item
+
+
+class OrderItemSerializer(serializers.ModelSerializer):
+    customized_image_url = serializers.SerializerMethodField()
+    customized_front_image_url = serializers.SerializerMethodField()
+    customized_back_image_url = serializers.SerializerMethodField()
+    user_front_image_url = serializers.SerializerMethodField()
+    user_back_image_url = serializers.SerializerMethodField()
+    generated_images = serializers.SerializerMethodField()
+    subtotal = serializers.DecimalField(max_digits=10, decimal_places=2, read_only=True)
+
+    class Meta:
+        model = OrderItem
+        fields = [
+            'id',
+            'product',
+            'product_name',
+            'quantity',
+            'price',
+            'size',
+            'measurements',
+            'user_front_image',
+            'user_front_image_url',
+            'user_back_image',
+            'user_back_image_url',
+            'customized_image',
+            'customized_image_url',
+            'customized_front_image',
+            'customized_front_image_url',
+            'customized_back_image',
+            'customized_back_image_url',
+            'generated_images',
+            'custom_details',
+            'subtotal'
+        ]
+
+    def get_customized_image_url(self, obj):
+        return get_absolute_media_url(obj.customized_image, self.context.get('request'))
+
+    def get_customized_front_image_url(self, obj):
+        return get_absolute_media_url(obj.customized_front_image, self.context.get('request'))
+
+    def get_customized_back_image_url(self, obj):
+        return get_absolute_media_url(obj.customized_back_image, self.context.get('request'))
+
+    def get_user_front_image_url(self, obj):
+        return get_absolute_media_url(obj.user_front_image, self.context.get('request'))
+
+    def get_user_back_image_url(self, obj):
+        return get_absolute_media_url(obj.user_back_image, self.context.get('request'))
+
+    def get_generated_images(self, obj):
+        request = self.context.get('request')
+        raw_images = obj.generated_images
+        result = []
+
+        if isinstance(raw_images, list) and raw_images:
+            for img in raw_images:
+                if isinstance(img, str) and img:
+                    if request and img.startswith('/'):
+                        result.append(request.build_absolute_uri(img))
+                    else:
+                        result.append(img)
+                elif isinstance(img, (dict, list)):
+                    result.append(img)
+            return result
+        elif isinstance(raw_images, str) and raw_images:
+            if request and raw_images.startswith('/'):
+                return [request.build_absolute_uri(raw_images)]
+            return [raw_images]
+
+        fallback_urls = []
+        for img_field in [obj.customized_front_image, obj.customized_back_image, obj.customized_image]:
+            url = get_absolute_media_url(img_field, request)
+            if url and url not in fallback_urls:
+                fallback_urls.append(url)
+
+        return fallback_urls
+
+
+class OrderSerializer(serializers.ModelSerializer):
+    items = OrderItemSerializer(many=True, read_only=True)
+
+    class Meta:
+        model = Order
+        fields = [
+            'id',
+            'order_number',
+            'user',
+            'total_price',
+            'status',
+            'shipping_address',
+            'notes',
+            'items',
+            'created_at',
+            'updated_at'
+        ]
+
+
+class CheckoutSerializer(serializers.Serializer):
+    shipping_address = serializers.CharField(required=False, allow_blank=True)
+    notes = serializers.CharField(required=False, allow_blank=True)
+
+    def save(self, cart=None, user=None, **kwargs):
+        cart = cart or kwargs.get('cart') or self.context.get('cart')
+        user = user or kwargs.get('user') or (self.context.get('request').user if self.context.get('request') else None)
+        return self.create_order(cart=cart, user=user)
+
+    def create_order(self, cart, user=None):
+        if not cart:
+            raise serializers.ValidationError("Cart is required for checkout.")
+
+        cart_items = cart.items.all()
+        if not cart_items.exists():
+            raise serializers.ValidationError("Cannot checkout with an empty cart.")
+
+        total_price = cart.total_price
+
+        order = Order.objects.create(
+            user=user if (user and user.is_authenticated) else None,
+            total_price=total_price,
+            shipping_address=self.validated_data.get('shipping_address', ''),
+            notes=self.validated_data.get('notes', ''),
+            status='pending'
+        )
+
+        for item in cart_items:
+            order_item = OrderItem(
+                order=order,
+                product=item.product,
+                product_name=item.product.name,
+                quantity=item.quantity,
+                price=item.unit_price,
+                size=item.size,
+                measurements=item.measurements,
+                generated_images=item.generated_images,
+                custom_details=item.custom_details
+            )
+
+            # Copy image files from CartItem to OrderItem
+            copy_image_field(item.user_front_image, order_item.user_front_image)
+            copy_image_field(item.user_back_image, order_item.user_back_image)
+            copy_image_field(item.customized_image, order_item.customized_image)
+            copy_image_field(item.customized_front_image, order_item.customized_front_image)
+            copy_image_field(item.customized_back_image, order_item.customized_back_image)
+
+            order_item.save()
+
+        # Clear cart after successful checkout
+        cart_items.delete()
+
+        return order
+

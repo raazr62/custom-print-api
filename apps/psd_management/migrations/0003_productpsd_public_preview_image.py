@@ -6,7 +6,7 @@ from django.db import migrations, models
 class Migration(migrations.Migration):
 
     dependencies = [
-        ("psd_manager", "0002_productpsd_preview_image_alter_productpsd_order"),
+        ("psd_management", "0002_productpsd_preview_image_alter_productpsd_order"),
     ]
 
     operations = [
