@@ -41,6 +41,34 @@ def process_image_input(image_field, file_input=None, path_input=None):
                 image_field.save(filename, ContentFile(f.read()), save=False)
 
 
+def clean_and_split_image_links(val):
+    if not val:
+        return []
+    if isinstance(val, str):
+        val = val.strip()
+        if not val:
+            return []
+        try:
+            import json
+            parsed = json.loads(val)
+            return clean_and_split_image_links(parsed)
+        except Exception:
+            if ',' in val:
+                return [p.strip() for p in val.split(',') if p.strip()]
+            elif '\n' in val:
+                return [p.strip() for p in val.split('\n') if p.strip()]
+            return [val]
+    elif isinstance(val, list):
+        result = []
+        for item in val:
+            cleaned = clean_and_split_image_links(item)
+            result.extend(cleaned)
+        return result
+    elif isinstance(val, dict):
+        return [val]
+    return []
+
+
 class FlexibleJSONField(serializers.JSONField):
     def to_internal_value(self, data):
         if data is None:
@@ -53,6 +81,8 @@ class FlexibleJSONField(serializers.JSONField):
                 import json
                 return json.loads(data)
             except Exception:
+                if ',' in data or '\n' in data:
+                    return clean_and_split_image_links(data)
                 return [data]
         return super().to_internal_value(data)
 
@@ -115,10 +145,10 @@ class CartItemSerializer(serializers.ModelSerializer):
 
     def get_generated_images(self, obj):
         request = self.context.get('request')
-        raw_images = obj.generated_images
+        raw_images = clean_and_split_image_links(obj.generated_images)
         result = []
 
-        if isinstance(raw_images, list) and raw_images:
+        if raw_images:
             for img in raw_images:
                 if isinstance(img, str) and img:
                     if request and img.startswith('/'):
@@ -128,10 +158,6 @@ class CartItemSerializer(serializers.ModelSerializer):
                 elif isinstance(img, (dict, list)):
                     result.append(img)
             return result
-        elif isinstance(raw_images, str) and raw_images:
-            if request and raw_images.startswith('/'):
-                return [request.build_absolute_uri(raw_images)]
-            return [raw_images]
 
         fallback_urls = []
         for img_field in [obj.customized_front_image, obj.customized_back_image, obj.customized_image]:
@@ -180,28 +206,14 @@ class AddToCartSerializer(serializers.Serializer):
     def validate_generated_images(self, value):
         if value is None:
             return value
-        if isinstance(value, str):
-            value = value.strip()
-            if not value:
-                return []
-            try:
-                import json
-                parsed = json.loads(value)
-                return parsed
-            except Exception:
-                return [value]
-        return value
+        return clean_and_split_image_links(value)
 
     def save(self, cart):
         vdata = self.validated_data
         product = Product.objects.get(id=vdata['product_id'])
         unit_price = product.price or 0.00
 
-        gen_imgs = vdata.get('generated_images')
-        if isinstance(gen_imgs, str):
-            gen_imgs = [gen_imgs]
-        elif not gen_imgs and not isinstance(gen_imgs, list):
-            gen_imgs = []
+        gen_imgs = clean_and_split_image_links(vdata.get('generated_images'))
 
         if not gen_imgs:
             paths = [
@@ -209,7 +221,7 @@ class AddToCartSerializer(serializers.Serializer):
                 vdata.get('generated_back_image_path'),
                 vdata.get('generated_image_path')
             ]
-            gen_imgs = [p for p in paths if p]
+            gen_imgs = clean_and_split_image_links([p for p in paths if p])
 
         cart_item = CartItem(
             cart=cart,
