@@ -41,6 +41,22 @@ def process_image_input(image_field, file_input=None, path_input=None):
                 image_field.save(filename, ContentFile(f.read()), save=False)
 
 
+class FlexibleJSONField(serializers.JSONField):
+    def to_internal_value(self, data):
+        if data is None:
+            return data
+        if isinstance(data, str):
+            data = data.strip()
+            if not data:
+                return []
+            try:
+                import json
+                return json.loads(data)
+            except Exception:
+                return [data]
+        return super().to_internal_value(data)
+
+
 class SimpleProductSerializer(serializers.ModelSerializer):
     class Meta:
         model = Product
@@ -54,6 +70,7 @@ class CartItemSerializer(serializers.ModelSerializer):
     customized_back_image_url = serializers.SerializerMethodField()
     user_front_image_url = serializers.SerializerMethodField()
     user_back_image_url = serializers.SerializerMethodField()
+    generated_images = serializers.SerializerMethodField()
     subtotal = serializers.DecimalField(max_digits=10, decimal_places=2, read_only=True)
 
     class Meta:
@@ -96,6 +113,34 @@ class CartItemSerializer(serializers.ModelSerializer):
     def get_user_back_image_url(self, obj):
         return get_absolute_media_url(obj.user_back_image, self.context.get('request'))
 
+    def get_generated_images(self, obj):
+        request = self.context.get('request')
+        raw_images = obj.generated_images
+        result = []
+
+        if isinstance(raw_images, list) and raw_images:
+            for img in raw_images:
+                if isinstance(img, str) and img:
+                    if request and img.startswith('/'):
+                        result.append(request.build_absolute_uri(img))
+                    else:
+                        result.append(img)
+                elif isinstance(img, (dict, list)):
+                    result.append(img)
+            return result
+        elif isinstance(raw_images, str) and raw_images:
+            if request and raw_images.startswith('/'):
+                return [request.build_absolute_uri(raw_images)]
+            return [raw_images]
+
+        fallback_urls = []
+        for img_field in [obj.customized_front_image, obj.customized_back_image, obj.customized_image]:
+            url = get_absolute_media_url(img_field, request)
+            if url and url not in fallback_urls:
+                fallback_urls.append(url)
+
+        return fallback_urls
+
 
 class CartSerializer(serializers.ModelSerializer):
     items = CartItemSerializer(many=True, read_only=True)
@@ -111,7 +156,7 @@ class AddToCartSerializer(serializers.Serializer):
     quantity = serializers.IntegerField(default=1, min_value=1)
     
     size = serializers.CharField(required=False, allow_blank=True, allow_null=True)
-    measurements = serializers.JSONField(required=False, allow_null=True)
+    measurements = FlexibleJSONField(required=False, allow_null=True)
 
     user_front_image = serializers.ImageField(required=False, allow_null=True)
     user_back_image = serializers.ImageField(required=False, allow_null=True)
@@ -124,18 +169,47 @@ class AddToCartSerializer(serializers.Serializer):
     generated_front_image_path = serializers.CharField(required=False, allow_blank=True, allow_null=True)
     generated_back_image_path = serializers.CharField(required=False, allow_blank=True, allow_null=True)
 
-    generated_images = serializers.JSONField(required=False, allow_null=True)
-    custom_details = serializers.JSONField(required=False, allow_null=True)
+    generated_images = FlexibleJSONField(required=False, allow_null=True)
+    custom_details = FlexibleJSONField(required=False, allow_null=True)
 
     def validate_product_id(self, value):
         if not Product.objects.filter(id=value).exists():
             raise serializers.ValidationError("Product with this ID does not exist.")
         return value
 
+    def validate_generated_images(self, value):
+        if value is None:
+            return value
+        if isinstance(value, str):
+            value = value.strip()
+            if not value:
+                return []
+            try:
+                import json
+                parsed = json.loads(value)
+                return parsed
+            except Exception:
+                return [value]
+        return value
+
     def save(self, cart):
         vdata = self.validated_data
         product = Product.objects.get(id=vdata['product_id'])
         unit_price = product.price or 0.00
+
+        gen_imgs = vdata.get('generated_images')
+        if isinstance(gen_imgs, str):
+            gen_imgs = [gen_imgs]
+        elif not gen_imgs and not isinstance(gen_imgs, list):
+            gen_imgs = []
+
+        if not gen_imgs:
+            paths = [
+                vdata.get('generated_front_image_path'),
+                vdata.get('generated_back_image_path'),
+                vdata.get('generated_image_path')
+            ]
+            gen_imgs = [p for p in paths if p]
 
         cart_item = CartItem(
             cart=cart,
@@ -144,7 +218,7 @@ class AddToCartSerializer(serializers.Serializer):
             price=unit_price,
             size=vdata.get('size'),
             measurements=vdata.get('measurements'),
-            generated_images=vdata.get('generated_images') or [],
+            generated_images=gen_imgs,
             custom_details=vdata.get('custom_details')
         )
 
@@ -169,6 +243,16 @@ class AddToCartSerializer(serializers.Serializer):
             path_input=vdata.get('generated_back_image_path')
         )
 
+        if not cart_item.generated_images:
+            fallback = []
+            if cart_item.customized_front_image:
+                fallback.append(cart_item.customized_front_image.url)
+            if cart_item.customized_back_image:
+                fallback.append(cart_item.customized_back_image.url)
+            if cart_item.customized_image and not cart_item.customized_front_image:
+                fallback.append(cart_item.customized_image.url)
+            cart_item.generated_images = fallback
+
         cart_item.save()
         return cart_item
 
@@ -179,6 +263,7 @@ class OrderItemSerializer(serializers.ModelSerializer):
     customized_back_image_url = serializers.SerializerMethodField()
     user_front_image_url = serializers.SerializerMethodField()
     user_back_image_url = serializers.SerializerMethodField()
+    generated_images = serializers.SerializerMethodField()
     subtotal = serializers.DecimalField(max_digits=10, decimal_places=2, read_only=True)
 
     class Meta:
@@ -220,6 +305,34 @@ class OrderItemSerializer(serializers.ModelSerializer):
 
     def get_user_back_image_url(self, obj):
         return get_absolute_media_url(obj.user_back_image, self.context.get('request'))
+
+    def get_generated_images(self, obj):
+        request = self.context.get('request')
+        raw_images = obj.generated_images
+        result = []
+
+        if isinstance(raw_images, list) and raw_images:
+            for img in raw_images:
+                if isinstance(img, str) and img:
+                    if request and img.startswith('/'):
+                        result.append(request.build_absolute_uri(img))
+                    else:
+                        result.append(img)
+                elif isinstance(img, (dict, list)):
+                    result.append(img)
+            return result
+        elif isinstance(raw_images, str) and raw_images:
+            if request and raw_images.startswith('/'):
+                return [request.build_absolute_uri(raw_images)]
+            return [raw_images]
+
+        fallback_urls = []
+        for img_field in [obj.customized_front_image, obj.customized_back_image, obj.customized_image]:
+            url = get_absolute_media_url(img_field, request)
+            if url and url not in fallback_urls:
+                fallback_urls.append(url)
+
+        return fallback_urls
 
 
 class OrderSerializer(serializers.ModelSerializer):
