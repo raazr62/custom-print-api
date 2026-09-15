@@ -7,7 +7,7 @@ from django.shortcuts import render
 from django.urls import path, reverse
 from django.utils.html import format_html
 from django.utils.safestring import mark_safe
-from apps.psd_manager.models import Product
+from apps.psd_management.models import Product
 from unfold.admin import ModelAdmin, TabularInline
 from .models import ProductCategory, ProductImage
 from apps.utils.helpers import admin_image_preview
@@ -71,7 +71,7 @@ class ProductAdmin(TabularInline):
     model = Product
     form = ProductInlineForm
     extra = 0
-    fields = ("name", "description", "thumbnail", "thumbnail_preview", "price", "order", "product_images_upload", "add_picture")
+    fields = ("name", "description", "thumbnail", "thumbnail_preview", "price", "is_top_selling", "order", "product_images_upload", "add_picture")
     readonly_fields = ("thumbnail_preview", "add_picture")
 
     @admin.display(description="Thumbnail Preview")

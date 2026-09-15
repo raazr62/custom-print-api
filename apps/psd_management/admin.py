@@ -83,9 +83,10 @@ class ProductPSDInline(TabularInline):
 
 @admin.register(Product)
 class ProductAdmin(ModelAdmin):
-    list_display = ('id', 'name', 'thumbnail_Preview', 'order', 'updated_at')
+    list_display = ('id', 'name', 'thumbnail_Preview', 'price', 'is_top_selling', 'order', 'updated_at')
     list_display_links = ('id', 'name')
-    list_editable = ('order',)
+    list_editable = ('is_top_selling', 'order')
+    list_filter = ('is_top_selling', 'category')
     search_fields = ('id', 'name',)
     inlines = [ProductPSDInline]
 

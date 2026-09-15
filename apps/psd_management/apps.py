@@ -1,9 +1,9 @@
 from django.apps import AppConfig
 
 
-class PsdManagerConfig(AppConfig):
+class PsdManagementConfig(AppConfig):
     default_auto_field = 'django.db.models.BigAutoField'
-    name = 'apps.psd_manager'
+    name = 'apps.psd_management'
 
     def ready(self):
-        import apps.psd_manager.signals
+        import apps.psd_management.signals
