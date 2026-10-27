@@ -30,13 +30,17 @@ class InitiatePaymentView(APIView):
         if gateway == 'paymob':
             try:
                 paymob = PaymobService()
+                paymob_currency = transaction.currency
+                if not paymob_currency or str(paymob_currency).upper() == 'USD':
+                    paymob_currency = 'EGP'
+
                 paymob_res = paymob.initiate_checkout(
                     amount=transaction.amount,
                     merchant_order_id=transaction.transaction_id,
                     billing_data={
                         "email": request.user.email if (request.user and request.user.is_authenticated) else "customer@example.com"
                     },
-                    currency=transaction.currency or "EGP"
+                    currency=paymob_currency
                 )
                 checkout_url = paymob_res.get('checkout_url')
                 paymob_data = paymob_res
