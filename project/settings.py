@@ -298,6 +298,12 @@ GOOGLE_SECRET_KEY = config('GOOGLE_SECRET_KEY')
 
 GOOGLE_OAUTH_AUD_ID = config('GOOGLE_OAUTH_AUD_ID')
 
+# Login with Apple
+
+APPLE_CLIENT_IDS = [
+    c.strip() for c in os.getenv("APPLE_CLIENT_IDS", "").split(",") if c.strip()
+]
+
 # Stripe
 STRIPE_SECRET_KEY = config('STRIPE_SECRET_KEY')
 STRIPE_WEBHOOK_SECRET = config('STRIPE_WEBHOOK_SECRET') 
