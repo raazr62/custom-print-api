@@ -88,3 +88,9 @@ uvicorn==0.34.0
 vine==5.1.0
 wcwidth==0.3.5
 whitenoise==6.9.0
+
+# NEVER install directly full requirements
+# linux
+# numpy==1.26.4
+# opencv-python-headless==4.10.0.84
+# psd-tools==1.16.0
