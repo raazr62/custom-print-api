@@ -59,10 +59,14 @@ class PaymobService:
     def __init__(self):
         self.base_url = config("PAYMOB_BASE_URL", default="https://accept.paymob.com").rstrip("/")
         self.mock = config("PAYMOB_MOCK", default=False, cast=bool)
+        self.use_payment_link = config("PAYMOB_USE_PAYMENT_LINK", default=True, cast=bool)
         self.api_key = config("PAYMOB_API_KEY").strip()
-        self.integration_id = int(config("PAYMOB_INTEGRATION_ID"))
-        self.iframe_id = config("PAYMOB_IFRAME_ID").strip()
+        self.public_key = config("PAYMOB_PUBLIC_KEY", default="").strip()
+        self.integration_id = int(config("PAYMOB_INTEGRATION_ID", default=0))
+        self.iframe_id = config("PAYMOB_IFRAME_ID", default="").strip()
         self.hmac_secret = config("PAYMOB_HMAC_SECRET", default="").strip()
+        self.return_url = config("PAYMOB_RETURN_URL", default="").strip()
+        self.callback_url = config("PAYMOB_CALLBACK_URL", default="").strip()
 
     # ---------------------------------------------------------------- helpers
     @staticmethod
@@ -71,10 +75,10 @@ class PaymobService:
         cents = Decimal(str(amount)) * 100
         return int(cents.quantize(Decimal("1"), rounding=ROUND_HALF_UP))
 
-    def _post(self, endpoint, payload):
+    def _post(self, endpoint, payload, headers=None):
         url = f"{self.base_url}/api/{endpoint.lstrip('/')}"
         try:
-            response = requests.post(url, json=payload, timeout=REQUEST_TIMEOUT)
+            response = requests.post(url, json=payload, headers=headers, timeout=REQUEST_TIMEOUT)
             response.raise_for_status()
             return response.json()
         except requests.HTTPError as exc:
@@ -119,6 +123,36 @@ class PaymobService:
         })
         return self._require(data, "token", "acceptance/payment_keys")
 
+    def create_payment_link(self, auth_token, amount_cents, merchant_order_id, billing_data=None):
+        """Creates a dynamic customer payment link via Paymob ecommerce/payment-links."""
+        billing = dict(DEFAULT_BILLING)
+        if isinstance(billing_data, dict):
+            billing.update({k: v for k, v in billing_data.items() if v})
+
+        # Payment links use live integration ID (e.g. 2580919)
+        is_live = self.public_key.startswith("egy_pk_live") or (self.integration_id == 2580919)
+
+        first_name = billing.get("first_name", "")
+        last_name = billing.get("last_name", "")
+        full_name = f"{first_name} {last_name}".strip() or "Customer"
+
+        payload = {
+            "is_live": is_live,
+            "amount_cents": amount_cents,
+            "payment_methods": [self.integration_id],
+            "full_name": full_name,
+            "email": billing.get("email", "customer@example.com"),
+            "phone_number": billing.get("phone_number", "+201000000000"),
+            "description": f"Order {merchant_order_id}",
+        }
+        if self.return_url:
+            payload["redirection_url"] = self.return_url
+        if self.callback_url:
+            payload["notification_url"] = self.callback_url
+
+        headers = {"Authorization": f"Bearer {auth_token}"}
+        return self._post("ecommerce/payment-links", payload, headers=headers)
+
     def get_hosted_checkout_url(self, payment_token):
         return f"{self.base_url}/api/acceptance/iframes/{self.iframe_id}?payment_token={payment_token}"
 
@@ -141,6 +175,20 @@ class PaymobService:
 
         amount_cents = self.to_cents(amount)
         auth_token = self.get_auth_token()
+
+        if self.use_payment_link:
+            link_data = self.create_payment_link(
+                auth_token, amount_cents, merchant_order_id, billing_data=billing_data
+            )
+            paymob_order_id = str(link_data.get("order") or link_data.get("id"))
+            checkout_url = link_data.get("shorten_url") or link_data.get("client_url")
+            return {
+                "paymob_order_id": paymob_order_id,
+                "payment_token": str(link_data.get("id")),
+                "checkout_url": checkout_url,
+                "payment_link_id": link_data.get("id"),
+            }
+
         paymob_order_id = self.register_order(auth_token, amount_cents, merchant_order_id, currency)
         payment_token = self.get_payment_key(
             auth_token, paymob_order_id, amount_cents, currency, billing_data=billing_data
