@@ -1,613 +1,950 @@
-import os
 import cv2
 import numpy as np
 from PIL import Image, ImageChops
 from psd_tools import PSDImage
+from psd_tools.constants import Tag
+
+from .psd_mesh_service import jsonable, resolve
 
 
+# ==============================================================================
+# 1. PHOTOSHOP BLEND MODES
+# ==============================================================================
+def _normal(base, blend):
+    return blend
+
+
+def _multiply(base, blend):
+    return ((base.astype(np.uint16) * blend.astype(np.uint16)) // 255).astype(
+        np.uint8
+    )
+
+
+def _linear_burn(base, blend):
+    return np.clip(
+        base.astype(np.int16) + blend.astype(np.int16) - 255, 0, 255
+    ).astype(np.uint8)
+
+
+def _screen(base, blend):
+    return (
+        255
+        - (
+            (255 - base.astype(np.uint16))
+            * (255 - blend.astype(np.uint16))
+            // 255
+        )
+    ).astype(np.uint8)
+
+
+def _linear_dodge(base, blend):
+    return np.clip(
+        base.astype(np.int16) + blend.astype(np.int16), 0, 255
+    ).astype(np.uint8)
+
+
+def _overlay(base, blend):
+    b = base.astype(np.float32) / 255.0
+    f = blend.astype(np.float32) / 255.0
+    res = np.where(b < 0.5, 2.0 * b * f, 1.0 - 2.0 * (1.0 - b) * (1.0 - f))
+    return np.clip(res * 255.0, 0, 255).astype(np.uint8)
+
+
+def _soft_light(base, blend):
+    b = base.astype(np.float32) / 255.0
+    f = blend.astype(np.float32) / 255.0
+    res = np.where(
+        f < 0.5,
+        b - (1.0 - 2.0 * f) * b * (1.0 - b),
+        b + (2.0 * f - 1.0) * (np.sqrt(b) - b),
+    )
+    return np.clip(res * 255.0, 0, 255).astype(np.uint8)
+
+
+BLEND_FUNCS = {
+    "normal": _normal,
+    "multiply": _multiply,
+    "linear burn": _linear_burn,
+    "linearburn": _linear_burn,
+    "screen": _screen,
+    "linear dodge": _linear_dodge,
+    "lineardodge": _linear_dodge,
+    "overlay": _overlay,
+    "soft light": _soft_light,
+    "softlight": _soft_light,
+}
+
+
+def normalize_blend_mode(mode_str):
+    return (
+        str(mode_str or "normal")
+        .lower()
+        .replace("blendmode.", "")
+        .replace("_", " ")
+        .replace("-", " ")
+        .strip()
+    )
+
+
+def apply_psd_blend_mode(
+    background: Image.Image,
+    foreground: Image.Image,
+    mode_str: str,
+    opacity: float = 1.0,
+) -> Image.Image:
+    bg = np.array(background.convert("RGBA")).astype(np.uint8)
+    fg = np.array(foreground.convert("RGBA")).astype(np.uint8)
+
+    norm_mode = normalize_blend_mode(mode_str)
+    blend_fn = BLEND_FUNCS.get(norm_mode, _normal)
+
+    blended_rgb = (
+        blend_fn(bg[..., :3], fg[..., :3])
+        if blend_fn is not _normal
+        else fg[..., :3]
+    )
+
+    fg_alpha = (fg[..., 3:4].astype(np.float32) / 255.0) * float(opacity)
+    bg_alpha = bg[..., 3:4].astype(np.float32) / 255.0
+
+    out_rgb = (
+        bg[..., :3].astype(np.float32) * (1.0 - fg_alpha)
+        + blended_rgb.astype(np.float32) * fg_alpha
+    )
+    out_alpha = (fg_alpha + bg_alpha * (1.0 - fg_alpha)) * 255.0
+
+    out = np.dstack(
+        [
+            np.clip(out_rgb, 0, 255).astype(np.uint8),
+            np.clip(out_alpha, 0, 255).astype(np.uint8),
+        ]
+    )
+    return Image.fromarray(out)
+
+
+# ==============================================================================
+# 2. PSD PARSER & DESCRIPTOR EXTRACTION
+# ==============================================================================
+def get_flat_layer_list(container):
+    """Recursively collect leaf layers in bottom-to-top execution order."""
+    layers = []
+    for layer in container:
+        if hasattr(layer, "is_group") and layer.is_group():
+            layers.extend(get_flat_layer_list(layer))
+        else:
+            layers.append(layer)
+    return layers
+
+
+def list_smart_object_layers(psd):
+    return [
+        l
+        for l in get_flat_layer_list(psd)
+        if getattr(l, "kind", None) == "smartobject"
+    ]
+
+
+def extract_smart_object_data(psd, target_layer, fallback_layer_json=None):
+    """
+    Extracts Smart Object transform quad, intrinsic local_size (Sz), and
+    multi-slice bicubic Bezier mesh (quiltWarp / warp) directly from the PSD layer,
+    with fallback to pre-extracted mesh_json if needed.
+    """
+    tagged_blocks = getattr(getattr(target_layer, "_record", None), "tagged_blocks", {}) or {}
+
+    so_block = None
+    for tag_key in (
+        Tag.SMART_OBJECT_LAYER_DATA1,
+        Tag.SMART_OBJECT_LAYER_DATA2,
+        Tag.PLACED_LAYER2,
+        Tag.PLACED_LAYER1,
+    ):
+        if tag_key in tagged_blocks:
+            so_block = tagged_blocks[tag_key]
+            break
+
+    opacity_val = (
+        target_layer.opacity / 255.0
+        if target_layer.opacity > 1
+        else float(target_layer.opacity)
+    )
+
+    if so_block is not None:
+        resolved_top = resolve(jsonable(so_block.data))
+        resolved = (
+            resolved_top.get("data", resolved_top)
+            if isinstance(resolved_top, dict)
+            else {}
+        )
+        if "Trnf" in resolved:
+            trnf = resolved["Trnf"]
+            sz = (
+                resolved.get("Sz  ")
+                or resolved.get("Sz")
+                or {"Wdth": psd.width, "Hght": psd.height}
+            )
+            quilt = resolved.get("quiltWarp")
+            warp_desc = resolved.get("warp")
+
+            warp_source = None
+            if (
+                quilt
+                and isinstance(quilt, dict)
+                and quilt.get("warpStyle") == "warpCustom"
+            ):
+                warp_source = quilt
+            elif (
+                warp_desc
+                and isinstance(warp_desc, dict)
+                and warp_desc.get("warpStyle") == "warpCustom"
+            ):
+                warp_source = warp_desc
+
+            raw_trnf_quad = np.array(trnf, dtype=np.float32).reshape(4, 2)
+            local_w = float(sz.get("Wdth", psd.width))
+            local_h = float(sz.get("Hght", psd.height))
+
+            result = {
+                "canvas_size": (psd.width, psd.height),
+                "trnf_quad": raw_trnf_quad,
+                "local_size": (local_w, local_h),
+                "blend_mode": str(target_layer.blend_mode),
+                "opacity": opacity_val,
+                "layer": target_layer,
+                "mesh": None,
+            }
+
+            if warp_source:
+                bounds = warp_source.get(
+                    "bounds",
+                    {"Left": 0, "Top ": 0, "Rght": local_w, "Btom": local_h},
+                )
+                env = warp_source.get("customEnvelopeWarp", {})
+                mesh = env.get("meshPoints", {})
+
+                if isinstance(mesh, dict):
+                    hrzn = mesh.get("Hrzn")
+                    vrtc = mesh.get("Vrtc")
+                elif isinstance(mesh, list):
+                    hrzn = next(
+                        (
+                            m["values"]
+                            for m in mesh
+                            if isinstance(m, dict)
+                            and str(m.get("type", "")).lower().startswith("h")
+                        ),
+                        None,
+                    )
+                    vrtc = next(
+                        (
+                            m["values"]
+                            for m in mesh
+                            if isinstance(m, dict)
+                            and str(m.get("type", "")).lower().startswith("v")
+                        ),
+                        None,
+                    )
+                else:
+                    hrzn, vrtc = None, None
+
+                q_slice_x = env.get(
+                    "quiltSliceX",
+                    [bounds.get("Left", 0), bounds.get("Rght", local_w)],
+                )
+                q_slice_y = env.get(
+                    "quiltSliceY",
+                    [bounds.get("Top ", 0), bounds.get("Btom", local_h)],
+                )
+
+                dst_x_arr = (
+                    np.array(hrzn, dtype=np.float64) if hrzn is not None else None
+                )
+                dst_y_arr = (
+                    np.array(vrtc, dtype=np.float64) if vrtc is not None else None
+                )
+
+                result["mesh"] = {
+                    "rows": int(warp_source.get("deformNumRows", 4)),
+                    "cols": int(warp_source.get("deformNumCols", 4)),
+                    "u_order": int(warp_source.get("uOrder", 4)),
+                    "v_order": int(warp_source.get("vOrder", 4)),
+                    "bounds": (
+                        bounds.get("Left", 0),
+                        bounds.get("Top ", 0),
+                        bounds.get("Rght", 0),
+                        bounds.get("Btom", 0),
+                    ),
+                    "dst_x": dst_x_arr,
+                    "dst_y": dst_y_arr,
+                    "quilt_slice_x": np.array(q_slice_x, dtype=np.float64),
+                    "quilt_slice_y": np.array(q_slice_y, dtype=np.float64),
+                }
+
+                # Correct trnf_quad placement using deform envelope bounds
+                if dst_x_arr is not None and dst_y_arr is not None:
+                    min_x, max_x = float(dst_x_arr.min()), float(dst_x_arr.max())
+                    min_y, max_y = float(dst_y_arr.min()), float(dst_y_arr.max())
+                    if max_x > min_x and max_y > min_y:
+                        mesh_bounds_quad = np.float32(
+                            [
+                                [min_x, min_y],
+                                [max_x, min_y],
+                                [max_x, max_y],
+                                [min_x, max_y],
+                            ]
+                        )
+                        local_size_quad = np.float32(
+                            [
+                                [0, 0],
+                                [local_w, 0],
+                                [local_w, local_h],
+                                [0, local_h],
+                            ]
+                        )
+                        M_mesh_to_canvas = cv2.getPerspectiveTransform(
+                            mesh_bounds_quad, raw_trnf_quad
+                        )
+                        result["trnf_quad"] = cv2.perspectiveTransform(
+                            local_size_quad.reshape(-1, 1, 2), M_mesh_to_canvas
+                        ).reshape(4, 2)
+
+            return result
+
+    # Fallback to pre-extracted mesh_json if raw tagged block was unavailable
+    if fallback_layer_json and "placedLayer" in fallback_layer_json:
+        placed = fallback_layer_json["placedLayer"]
+        tr = placed.get("transform") or [
+            target_layer.left,
+            target_layer.top,
+            target_layer.right,
+            target_layer.top,
+            target_layer.right,
+            target_layer.bottom,
+            target_layer.left,
+            target_layer.bottom,
+        ]
+        raw_trnf_quad = np.array(tr, dtype=np.float32).reshape(4, 2)
+        local_w = float(placed.get("width") or max(1, target_layer.width))
+        local_h = float(placed.get("height") or max(1, target_layer.height))
+
+        warp_info = placed.get("quiltWarp") or placed.get("warp") or {}
+        mesh_dict = None
+        if (
+            isinstance(warp_info, dict)
+            and warp_info.get("style") == "custom"
+            and isinstance(warp_info.get("customEnvelopeWarp"), dict)
+        ):
+            env = warp_info["customEnvelopeWarp"]
+            pts = env.get("meshPoints", [])
+            hrzn = next(
+                (
+                    m["values"]
+                    for m in pts
+                    if isinstance(m, dict)
+                    and str(m.get("type", "")).lower().startswith("h")
+                ),
+                None,
+            )
+            vrtc = next(
+                (
+                    m["values"]
+                    for m in pts
+                    if isinstance(m, dict)
+                    and str(m.get("type", "")).lower().startswith("v")
+                ),
+                None,
+            )
+            if hrzn and vrtc:
+                dst_x_arr = np.array(hrzn, dtype=np.float64)
+                dst_y_arr = np.array(vrtc, dtype=np.float64)
+                qsx = env.get("quiltSliceX") or [0.0, local_w]
+                qsy = env.get("quiltSliceY") or [0.0, local_h]
+                mesh_dict = {
+                    "rows": int(warp_info.get("deformNumRows", 4)),
+                    "cols": int(warp_info.get("deformNumCols", 4)),
+                    "u_order": int(warp_info.get("uOrder", 4)),
+                    "v_order": int(warp_info.get("vOrder", 4)),
+                    "bounds": (0, 0, local_w, local_h),
+                    "dst_x": dst_x_arr,
+                    "dst_y": dst_y_arr,
+                    "quilt_slice_x": np.array(qsx, dtype=np.float64),
+                    "quilt_slice_y": np.array(qsy, dtype=np.float64),
+                }
+                min_x, max_x = float(dst_x_arr.min()), float(dst_x_arr.max())
+                min_y, max_y = float(dst_y_arr.min()), float(dst_y_arr.max())
+                if max_x > min_x and max_y > min_y:
+                    mesh_bounds_quad = np.float32(
+                        [
+                            [min_x, min_y],
+                            [max_x, min_y],
+                            [max_x, max_y],
+                            [min_x, max_y],
+                        ]
+                    )
+                    local_size_quad = np.float32(
+                        [
+                            [0, 0],
+                            [local_w, 0],
+                            [local_w, local_h],
+                            [0, local_h],
+                        ]
+                    )
+                    M_mesh_to_canvas = cv2.getPerspectiveTransform(
+                        mesh_bounds_quad, raw_trnf_quad
+                    )
+                    raw_trnf_quad = cv2.perspectiveTransform(
+                        local_size_quad.reshape(-1, 1, 2), M_mesh_to_canvas
+                    ).reshape(4, 2)
+
+        return {
+            "canvas_size": (psd.width, psd.height),
+            "trnf_quad": raw_trnf_quad,
+            "local_size": (local_w, local_h),
+            "blend_mode": str(target_layer.blend_mode),
+            "opacity": opacity_val,
+            "layer": target_layer,
+            "mesh": mesh_dict,
+        }
+
+    raise ValueError(
+        f"No smart object descriptor block found on layer '{target_layer.name}'."
+    )
+
+
+def extract_layer_mask(layer, canvas_size):
+    mask = getattr(layer, "mask", None)
+    if mask is None:
+        return None
+    if hasattr(mask, "is_enabled") and not mask.is_enabled:
+        return None
+    if getattr(mask, "disabled", False):
+        return None
+
+    cw, ch = canvas_size
+    bg_val = int(getattr(mask, "background_color", 0))
+    canvas_mask = np.full((ch, cw), bg_val, dtype=np.uint8)
+
+    try:
+        mask_img = mask.topil()
+    except Exception:
+        mask_img = None
+
+    if mask_img is None:
+        return canvas_mask
+
+    mx0, my0, mx1, my1 = mask.bbox
+    mask_arr = np.array(mask_img.convert("L"))
+
+    cx0, cy0 = max(mx0, 0), max(my0, 0)
+    cx1, cy1 = min(mx1, cw), min(my1, ch)
+    if cx1 <= cx0 or cy1 <= cy0:
+        return canvas_mask
+
+    sx0, sy0 = cx0 - mx0, cy0 - my0
+    sx1, sy1 = sx0 + (cx1 - cx0), sy0 + (cy1 - cy0)
+    canvas_mask[cy0:cy1, cx0:cx1] = mask_arr[sy0:sy1, sx0:sx1]
+    return canvas_mask
+
+
+# ==============================================================================
+# 3. 2D DESIGN PLACEMENT & 3D MULTI-SLICE BEZIER WARP ENGINE
+# ==============================================================================
+def fit_design(
+    design_img: Image.Image,
+    target_w: float,
+    target_h: float,
+    mode="fill",
+    scale=None,
+    offset_x=None,
+    offset_y=None,
+) -> Image.Image:
+    """
+    Prepares the full-resolution 2D Smart Object canvas (target_w x target_h).
+    Supports both preset modes ('fill', 'fit', 'stretch', 'center', 'none')
+    and explicit interactive editor placement (scale, offset_x, offset_y).
+    """
+    design_img = design_img.convert("RGBA")
+    dw, dh = design_img.size
+    target_w_i, target_h_i = max(1, int(round(target_w))), max(1, int(round(target_h)))
+
+    # Interactive custom placement (matching Tkinter MockupApp.get_composite_design)
+    if scale is not None or offset_x is not None or offset_y is not None:
+        full_canvas = Image.new("RGBA", (target_w_i, target_h_i), (0, 0, 0, 0))
+        if scale is not None:
+            s_val = float(scale)
+            # Accept either percentage (e.g. 110) or ratio (e.g. 1.1)
+            img_scale = s_val / 100.0 if s_val > 10.0 else s_val
+        else:
+            img_scale = 1.0
+
+        scaled_w = max(1, int(round(dw * img_scale)))
+        scaled_h = max(1, int(round(dh * img_scale)))
+        scaled_user = design_img.resize((scaled_w, scaled_h), Image.Resampling.LANCZOS)
+
+        px = (
+            int(round(float(offset_x)))
+            if offset_x is not None
+            else (target_w_i - scaled_w) // 2
+        )
+        py = (
+            int(round(float(offset_y)))
+            if offset_y is not None
+            else (target_h_i - scaled_h) // 2
+        )
+        full_canvas.paste(scaled_user, (px, py), scaled_user)
+        return full_canvas
+
+    mode = str(mode or "fill").lower().strip()
+
+    if mode == "none":
+        canvas = Image.new("RGBA", (target_w_i, target_h_i), (0, 0, 0, 0))
+        crop_w, crop_h = min(dw, target_w_i), min(dh, target_h_i)
+        cropped = design_img.crop((0, 0, crop_w, crop_h))
+        canvas.paste(cropped, (0, 0), cropped)
+        return canvas
+
+    if mode == "stretch":
+        return design_img.resize((target_w_i, target_h_i), Image.Resampling.LANCZOS)
+
+    scale_w = target_w_i / float(dw)
+    scale_h = target_h_i / float(dh)
+    s = (
+        max(scale_w, scale_h)
+        if mode == "fill"
+        else (min(scale_w, scale_h) if mode == "fit" else 1.0)
+    )
+
+    new_w, new_h = max(1, round(dw * s)), max(1, round(dh * s))
+    resized = design_img.resize((new_w, new_h), Image.Resampling.LANCZOS)
+
+    canvas = Image.new("RGBA", (target_w_i, target_h_i), (0, 0, 0, 0))
+    if mode == "fill":
+        left = (new_w - target_w_i) // 2
+        top = (new_h - target_h_i) // 2
+        resized = resized.crop((left, top, left + target_w_i, top + target_h_i))
+        canvas.paste(resized, (0, 0))
+    else:
+        offset = ((target_w_i - new_w) // 2, (target_h_i - new_h) // 2)
+        canvas.paste(resized, offset, resized)
+    return canvas
+
+
+def _bernstein(i, t):
+    return [(1 - t) ** 3, 3 * t * (1 - t) ** 2, 3 * t**2 * (1 - t), t**3][i]
+
+
+def _bezier_patch_eval(u_grid, v_grid, ctrl_x, ctrl_y):
+    Bu = np.array([[_bernstein(j, u) for j in range(4)] for u in u_grid])
+    Bv = np.array([[_bernstein(i, v) for i in range(4)] for v in v_grid])
+    cx = np.array(ctrl_x, dtype=np.float64).reshape(4, 4)
+    cy = np.array(ctrl_y, dtype=np.float64).reshape(4, 4)
+    dst_x = np.einsum("ia,jb,ab->ij", Bv, Bu, cx)
+    dst_y = np.einsum("ia,jb,ab->ij", Bv, Bu, cy)
+    return dst_x, dst_y
+
+
+def _fill_patch_map(
+    map_x,
+    map_y,
+    ctrl_x,
+    ctrl_y,
+    src_x0,
+    src_y0,
+    src_x1,
+    src_y1,
+    canvas_w_s,
+    canvas_h_s,
+    img_w,
+    img_h,
+    subdiv=16,
+):
+    grid = np.linspace(0.0, 1.0, subdiv)
+    dst_x, dst_y = _bezier_patch_eval(grid, grid, ctrl_x, ctrl_y)
+
+    for i in range(subdiv - 1):
+        for j in range(subdiv - 1):
+            dst_q = np.array(
+                [
+                    [dst_x[i, j], dst_y[i, j]],
+                    [dst_x[i, j + 1], dst_y[i, j + 1]],
+                    [dst_x[i + 1, j + 1], dst_y[i + 1, j + 1]],
+                    [dst_x[i + 1, j], dst_y[i + 1, j]],
+                ],
+                dtype=np.float32,
+            )
+
+            su0 = src_x0 + (j / (subdiv - 1)) * (src_x1 - src_x0)
+            su1 = src_x0 + ((j + 1) / (subdiv - 1)) * (src_x1 - src_x0)
+            sv0 = src_y0 + (i / (subdiv - 1)) * (src_y1 - src_y0)
+            sv1 = src_y0 + ((i + 1) / (subdiv - 1)) * (src_y1 - src_y0)
+
+            src_q = np.array(
+                [[su0, sv0], [su1, sv0], [su1, sv1], [su0, sv1]],
+                dtype=np.float32,
+            )
+
+            H, _ = cv2.findHomography(dst_q, src_q)
+            if H is None:
+                continue
+
+            min_x = max(0, int(np.floor(dst_q[:, 0].min())))
+            max_x = min(canvas_w_s - 1, int(np.ceil(dst_q[:, 0].max())))
+            min_y = max(0, int(np.floor(dst_q[:, 1].min())))
+            max_y = min(canvas_h_s - 1, int(np.ceil(dst_q[:, 1].max())))
+
+            if min_x > max_x or min_y > max_y:
+                continue
+
+            local_w = max_x - min_x + 1
+            local_h = max_y - min_y + 1
+
+            # C++ rasterization of micro-quad interior + boundary (seam-free & fast)
+            local_quad = np.round(
+                dst_q - np.array([min_x, min_y], dtype=np.float32)
+            ).astype(np.int32)
+            local_mask = np.zeros((local_h, local_w), dtype=np.uint8)
+            cv2.fillPoly(local_mask, [local_quad], 255)
+            cv2.polylines(
+                local_mask, [local_quad], isClosed=True, color=255, thickness=1
+            )
+
+            if not np.any(local_mask):
+                continue
+
+            grid_x, grid_y = np.meshgrid(
+                np.arange(min_x, max_x + 1, dtype=np.float32),
+                np.arange(min_y, max_y + 1, dtype=np.float32),
+            )
+            inside_mask = local_mask.reshape(-1) > 0
+            pts_dst = np.stack([grid_x, grid_y], axis=-1).reshape(-1, 2)
+
+            valid_dst = pts_dst[inside_mask]
+            ones = np.ones((valid_dst.shape[0], 1), dtype=np.float32)
+            valid_h = np.hstack([valid_dst, ones])
+
+            src_h = valid_h @ H.T
+            valid_w = np.abs(src_h[:, 2]) > 1e-9
+            src_h = src_h[valid_w]
+            valid_dst = valid_dst[valid_w]
+
+            sx = src_h[:, 0] / src_h[:, 2]
+            sy = src_h[:, 1] / src_h[:, 2]
+
+            valid_bounds = (
+                (sx >= 0) & (sx < img_w - 1) & (sy >= 0) & (sy < img_h - 1)
+            )
+            vx = valid_dst[valid_bounds, 0].astype(int)
+            vy = valid_dst[valid_bounds, 1].astype(int)
+
+            map_x[vy, vx] = sx[valid_bounds]
+            map_y[vy, vx] = sy[valid_bounds]
+
+
+def warp_and_place(
+    design_img: Image.Image,
+    mesh: dict,
+    trnf_quad: np.ndarray,
+    local_size: tuple,
+    canvas_size: tuple,
+    supersample: int = 2,
+    subdiv: int = 16,
+) -> Image.Image:
+    """Warps design replacement image onto target PSD canvas using multi-slice Bezier mesh mapping."""
+    cw, ch = int(round(canvas_size[0])), int(round(canvas_size[1]))
+    cw_s, ch_s = cw * supersample, ch * supersample
+
+    img_arr = np.array(design_img.convert("RGBA"))
+    img_h, img_w = img_arr.shape[:2]
+
+    lw, lh = local_size
+    src_rect = np.array([[0, 0], [lw, 0], [lw, lh], [0, lh]], dtype=np.float32)
+    dst_quad = trnf_quad.astype(np.float32)
+    M = cv2.getPerspectiveTransform(src_rect, dst_quad)
+
+    map_x = np.full((ch_s, cw_s), -1.0, dtype=np.float32)
+    map_y = np.full((ch_s, cw_s), -1.0, dtype=np.float32)
+
+    if mesh is None or mesh.get("dst_x") is None or mesh.get("dst_y") is None:
+        # Fallback to perspective placement via inverse homography mapping
+        Ms = M.copy()
+        Ms[0, :] *= supersample
+        Ms[1, :] *= supersample
+        Minv = np.linalg.inv(Ms)
+        xs, ys = np.meshgrid(
+            np.arange(cw_s, dtype=np.float64),
+            np.arange(ch_s, dtype=np.float64),
+        )
+        ones = np.ones_like(xs)
+        pts = np.stack([xs, ys, ones], axis=-1)
+        src_pts = pts @ Minv.T
+        w = src_pts[..., 2]
+        valid_w = np.abs(w) > 1e-9
+        safe_w = np.where(valid_w, w, 1.0)
+        sx = src_pts[..., 0] / safe_w
+        sy = src_pts[..., 1] / safe_w
+        inside = valid_w & (sx >= 0) & (sx < img_w) & (sy >= 0) & (sy < img_h)
+        map_x[inside] = sx[inside]
+        map_y[inside] = sy[inside]
+    else:
+        rows, cols = mesh["rows"], mesh["cols"]
+        qsx = mesh["quilt_slice_x"]
+        qsy = mesh["quilt_slice_y"]
+        n_xslices = max(1, len(qsx) - 1)
+        n_yslices = max(1, len(qsy) - 1)
+
+        pts_local = (
+            np.stack([mesh["dst_x"], mesh["dst_y"]], axis=1)
+            .astype(np.float32)
+            .reshape(-1, 1, 2)
+        )
+        pts_canvas = (
+            cv2.perspectiveTransform(pts_local, M).reshape(-1, 2) * supersample
+        )
+        mesh_cx = pts_canvas[:, 0]
+        mesh_cy = pts_canvas[:, 1]
+
+        for m in range(n_yslices):
+            for k in range(n_xslices):
+                row_idx = [3 * m + i for i in range(4)]
+                col_idx = [3 * k + j for j in range(4)]
+
+                if max(row_idx) >= rows or max(col_idx) >= cols:
+                    continue
+
+                ctrl_x = np.array(
+                    [mesh_cx[r * cols + c] for r in row_idx for c in col_idx]
+                )
+                ctrl_y = np.array(
+                    [mesh_cy[r * cols + c] for r in row_idx for c in col_idx]
+                )
+
+                src_x0, src_x1 = qsx[k], qsx[k + 1]
+                src_y0, src_y1 = qsy[m], qsy[m + 1]
+
+                _fill_patch_map(
+                    map_x,
+                    map_y,
+                    ctrl_x,
+                    ctrl_y,
+                    src_x0,
+                    src_y0,
+                    src_x1,
+                    src_y1,
+                    cw_s,
+                    ch_s,
+                    img_w,
+                    img_h,
+                    subdiv=subdiv,
+                )
+
+    map_x32 = map_x.astype(np.float32)
+    map_y32 = map_y.astype(np.float32)
+    warped_hi = cv2.remap(
+        img_arr,
+        map_x32,
+        map_y32,
+        interpolation=cv2.INTER_LANCZOS4,
+        borderMode=cv2.BORDER_CONSTANT,
+        borderValue=(0, 0, 0, 0),
+    )
+    warped = cv2.resize(warped_hi, (cw, ch), interpolation=cv2.INTER_AREA)
+
+    if warped.shape[2] == 4:
+        r, g, b, a = cv2.split(warped)
+        a = cv2.GaussianBlur(a, (3, 3), 0)
+        warped = cv2.merge([r, g, b, a])
+
+    return Image.fromarray(warped)
+
+
+# ==============================================================================
+# 4. MOCKUP ENGINE ORCHESTRATOR
+# ==============================================================================
 class MockupEngine:
+    """
+    Full multi-layer PSD Mockup Engine with multi-slice bicubic Bezier / Quilt warp
+    support (matching psd-processing-tinker).
+    """
 
-    def __init__(self, psd_path, mesh_json, user_image):
-
+    def __init__(
+        self,
+        psd_path,
+        mesh_json=None,
+        user_image=None,
+        fit_mode="fill",
+        use_mask=True,
+        scale=None,
+        offset_x=None,
+        offset_y=None,
+        supersample=2,
+        subdiv=16,
+    ):
         self.psd = PSDImage.open(psd_path)
-
         self.mesh_json = mesh_json
+        self.fit_mode = fit_mode
+        self.use_mask = use_mask
+        self.scale = scale
+        self.offset_x = offset_x
+        self.offset_y = offset_y
+        self.supersample = supersample
+        self.subdiv = subdiv
 
         if isinstance(user_image, Image.Image):
-            # Already a PIL Image — use directly
-            img = user_image.convert("RGBA")
+            self.user_pil = user_image.convert("RGBA")
         elif isinstance(user_image, str):
-            img = Image.open(user_image).convert("RGBA")
+            self.user_pil = Image.open(user_image).convert("RGBA")
         else:
-            # File-like object (e.g. Django InMemoryUploadedFile)
-            img = Image.open(user_image).convert("RGBA")
-
-        self.user_img = np.array(img)
+            self.user_pil = Image.open(user_image).convert("RGBA")
 
         self.canvas_w = self.psd.width
         self.canvas_h = self.psd.height
 
-        self.target_layer_indices = set()
-
-        # Quality/performance knob for mesh warp. Higher = smoother but slower.
-        # Your standalone script used 60; for API requests a smaller value is usually needed.
-        self.mesh_subdiv = 35
-
-    def bezier_calc(self, u, v, h_pts, v_pts):
-        def B(i, t):
-            return [(1 - t) ** 3, 3 * t * (1 - t) ** 2, 3 * t**2 * (1 - t), t**3][i]
-
-        x, y = 0.0, 0.0
-        for i in range(4):
-            for j in range(4):
-                coeff = B(i, v) * B(j, u)
-                x += float(h_pts[i * 4 + j]) * coeff
-                y += float(v_pts[i * 4 + j]) * coeff
-        return x, y
-
-    # MAIN ENGINE
-    def generate(self):
-
-        final_image = Image.new(
-            "RGBA",
-            (self.canvas_w, self.canvas_h),
-            (0, 0, 0, 0)
-        )
-
-        # support both formats: list or dict with children
+    def _build_fallback_json_lookup(self):
         layers_data = self.mesh_json
         if isinstance(layers_data, dict):
             layers_data = layers_data.get("children", [])
         if not isinstance(layers_data, list):
-            layers_data = []
-
-        self.target_layer_indices = self.detect_target_layers(
-            layers_data,
-            self.canvas_w,
-            self.canvas_h
-        )
-
-        total_layers = len(layers_data)
-        idx = 0
-
-        while idx < total_layers:
-
-            layer_data = layers_data[idx]
-
-            if layer_data.get("hidden", False):
-                idx += 1
-                continue
-
-            blend_mode = layer_data.get(
-                "blendMode",
-                "normal"
-            )
-
-            base_img = self.render_layer(
-                layer_data,
-                idx
-            )
-
-            final_image = self.apply_blend_mode(
-                final_image,
-                base_img,
-                blend_mode
-            )
-
-            # Photoshop clipping: subsequent layers with clipping=True are masked by the base layer alpha.
-            next_idx = idx + 1
-            while next_idx < total_layers and bool(layers_data[next_idx].get("clipping", False)):
-                clipped_layer_data = layers_data[next_idx]
-                if not clipped_layer_data.get("hidden", False):
-                    clipped_img = self.render_layer(clipped_layer_data, next_idx)
-                    base_alpha = base_img.getchannel("A")
-                    r, g, b, a = clipped_img.split()
-                    new_a = ImageChops.multiply(a, base_alpha)
-                    masked_clipped_img = Image.merge("RGBA", (r, g, b, new_a))
-                    c_blend = clipped_layer_data.get("blendMode", "normal")
-                    final_image = self.apply_blend_mode(final_image, masked_clipped_img, c_blend)
-                next_idx += 1
-
-            idx = next_idx
-
-        return final_image
-
-    # TARGET DETECTION
-    def detect_target_layers(self, layers_data, canvas_w, canvas_h):
-
-        target_indices = set()
-
-        for i, layer in enumerate(layers_data):
-
-            if layer.get("hidden", False):
-                continue
-
-            if "placedLayer" in layer:
-                name = str(layer.get("name", "")).lower()
-                # Exclude background, default Layer, shadow/highlight overlays
-                exclude_keywords = ["background", "layer", "shadow", "highlight"]
-                if not any(kw in name for kw in exclude_keywords):
-                    target_indices.add(i)
-
-        return target_indices
-
-    # RENDER LAYER
-    def render_layer(self, layer_data, layer_idx):
-
-        name = layer_data.get("name", "Unknown")
-
-        opacity = float(layer_data.get("opacity", 1.0))
-
-        if opacity > 1:
-            opacity = opacity / 255.0
-
-        psd_layer = self.get_psd_layer_object_by_name(name)
-
-        should_replace = (
-            layer_idx in self.target_layer_indices
-        )
-
-        # SMART OBJECT / WARP LAYER
-        if "placedLayer" in layer_data and should_replace:
-
-            warped_arr = self.run_warp_math(layer_data)
-
-            layer_img = Image.fromarray(warped_arr)
-
-            # If the PSD layer has meaningful alpha, use it as a mask (stencil) to keep content inside shape.
-            psd_layer_img = self.get_psd_layer_by_name(name)
-            if psd_layer_img and psd_layer_img.mode == "RGBA":
-                left = layer_data.get("left", 0)
-                top = layer_data.get("top", 0)
-                right = layer_data.get("right", left)
-                bottom = layer_data.get("bottom", top)
-                w = max(1, right - left)
-                h = max(1, bottom - top)
-
-                alpha_mask = np.array(
-                    psd_layer_img.getchannel("A").resize((w, h), Image.Resampling.LANCZOS)
-                )
-                non_zero_ratio = float(np.count_nonzero(alpha_mask)) / float(alpha_mask.size)
-                if non_zero_ratio > 0.02:
-                    # Normalize alpha mask to max 255 using the 90th percentile of active alpha to preserve solid design opacity
-                    active_alphas = alpha_mask[alpha_mask > 0]
-                    if len(active_alphas) > 0:
-                        p90 = max(float(np.percentile(active_alphas, 90)), 30.0)
-                        if p90 < 255:
-                            alpha_mask = np.clip(alpha_mask.astype(np.float32) * (255.0 / p90), 0, 255).astype(np.uint8)
-
-                    full_mask = Image.new("L", (self.canvas_w, self.canvas_h), 0)
-                    full_mask.paste(Image.fromarray(alpha_mask), (left, top))
-                    r, g, b, a = layer_img.split()
-                    new_a = ImageChops.multiply(a, full_mask)
-                    layer_img = Image.merge("RGBA", (r, g, b, new_a))
-
-        else:
-
-            psd_layer_img = self.get_psd_layer_by_name(name)
-
-            left = layer_data.get("left", 0)
-            top = layer_data.get("top", 0)
-
-            right = layer_data.get("right", left)
-            bottom = layer_data.get("bottom", top)
-
-            w = max(1, right - left)
-            h = max(1, bottom - top)
-
-            # USER IMAGE INSERT
-            if should_replace:
-
-                layer_img = self.place_user_image_in_bounds(
-                    left,
-                    top,
-                    right,
-                    bottom
-                )
-
-                # If the PSD layer has meaningful alpha, use it as a mask (stencil) to keep content inside shape.
-                if psd_layer_img and psd_layer_img.mode == "RGBA":
-                    alpha_mask = np.array(
-                        psd_layer_img.getchannel("A").resize((w, h), Image.Resampling.LANCZOS)
-                    )
-                    non_zero_ratio = float(np.count_nonzero(alpha_mask)) / float(alpha_mask.size)
-                    if non_zero_ratio > 0.02:
-                        # Normalize alpha mask to max 255 using the 90th percentile of active alpha to preserve solid design opacity
-                        active_alphas = alpha_mask[alpha_mask > 0]
-                        if len(active_alphas) > 0:
-                            p90 = max(float(np.percentile(active_alphas, 90)), 30.0)
-                            if p90 < 255:
-                                alpha_mask = np.clip(alpha_mask.astype(np.float32) * (255.0 / p90), 0, 255).astype(np.uint8)
-
-                        full_mask = Image.new("L", (self.canvas_w, self.canvas_h), 0)
-                        full_mask.paste(Image.fromarray(alpha_mask), (left, top))
-                        r, g, b, a = layer_img.split()
-                        new_a = ImageChops.multiply(a, full_mask)
-                        layer_img = Image.merge("RGBA", (r, g, b, new_a))
-
-            else:
-
-                layer_img = Image.new(
-                    "RGBA",
-                    (self.canvas_w, self.canvas_h),
-                    (0, 0, 0, 0)
-                )
-
-                if psd_layer_img:
-
-                    psd_layer_img = psd_layer_img.resize(
-                        (w, h),
-                        Image.Resampling.LANCZOS
-                    )
-
-                    layer_img.paste(
-                        psd_layer_img,
-                        (left, top),
-                        psd_layer_img
-                    )
-
-            # Apply simple rectangular mask from JSON if present.
-            if "mask" in layer_data and isinstance(layer_data.get("mask"), dict) and not layer_data["mask"].get(
-                "disabled", False
-            ):
-                m = layer_data["mask"]
-                mask_box = Image.new("L", (self.canvas_w, self.canvas_h), 0)
-                l, t, r, b = int(m.get("left", 0)), int(m.get("top", 0)), int(m.get("right", 0)), int(m.get("bottom", 0))
-                if r > l and b > t:
-                    mask_box.paste(255, (l, t, r, b))
-                    rr, gg, bb, aa = layer_img.split()
-                    new_a = ImageChops.multiply(aa, mask_box)
-                    layer_img = Image.merge("RGBA", (rr, gg, bb, new_a))
-
-        # APPLY PSD LAYER MASK (e.g. for hair overlays or manual masking in the PSD)
-        layer_img = self.apply_psd_layer_mask(layer_img, psd_layer)
-
-        # APPLY OPACITY
-        if opacity < 1.0:
-            layer_img = self.apply_opacity(
-                layer_img,
-                opacity
-            )
-
-        return layer_img
-
-    # GET PSD LAYER IMAGE
-    def get_psd_layer_by_name(self, name):
-
-        def search(container):
-
-            for layer in container:
-
-                if layer.name == name:
-
-                    try:
-                        img = layer.topil()
-
-                        if img.mode != "RGBA":
-                            img = img.convert("RGBA")
-
-                        return img
-
-                    except Exception:
-                        return None
-
-                if layer.is_group():
-
-                    result = search(layer)
-
-                    if result:
-                        return result
-
-            return None
-
-        return search(self.psd)
-
-    # GET PSD LAYER OBJECT
-    def get_psd_layer_object_by_name(self, name):
-
-        def search(container):
-
-            for layer in container:
-
-                if layer.name == name:
-                    return layer
-
-                if layer.is_group():
-
-                    result = search(layer)
-
-                    if result:
-                        return result
-
-            return None
-
-        return search(self.psd)
-
-    # APPLY PSD LAYER MASK
-    def apply_psd_layer_mask(self, layer_img, psd_layer):
-        if not psd_layer:
-            return layer_img
-
-        try:
-            mask = getattr(psd_layer, "mask", None)
-            if mask is None or getattr(mask, "disabled", False):
-                return layer_img
-
-            # Check if mask has topil method and bounding box is valid
-            if hasattr(mask, "topil") and mask.width > 0 and mask.height > 0:
-                mask_img = mask.topil()
-                if mask_img:
-                    bg_color = getattr(mask, "background_color", 255)
-                    # Create canvas-sized mask filled with background color
-                    canvas_mask = Image.new("L", (self.canvas_w, self.canvas_h), bg_color)
-                    canvas_mask.paste(mask_img, (mask.left, mask.top))
-
-                    # Apply to alpha channel
-                    r, g, b, a = layer_img.split()
-                    new_a = ImageChops.multiply(a, canvas_mask)
-                    return Image.merge("RGBA", (r, g, b, new_a))
-        except Exception as e:
-            print(f"Error applying mask for layer {psd_layer.name}: {e}")
-
-        return layer_img
-
-    # PLACE IMAGE INTO RECT
-    def place_user_image_in_bounds(
-        self,
-        left,
-        top,
-        right,
-        bottom
-    ):
-
-        w = max(1, right - left)
-        h = max(1, bottom - top)
-
-        src_h, src_w = self.user_img.shape[:2]
-
-        scale = min(w / src_w, h / src_h)
-
-        resized_w = max(1, int(src_w * scale))
-        resized_h = max(1, int(src_h * scale))
-
-        src_pil = Image.fromarray(self.user_img)
-
-        fitted = src_pil.resize(
-            (resized_w, resized_h),
-            Image.Resampling.LANCZOS
-        )
-
-        layer_img = Image.new(
-            "RGBA",
-            (self.canvas_w, self.canvas_h),
-            (0, 0, 0, 0)
-        )
-
-        paste_x = left + (w - resized_w) // 2
-        paste_y = top + (h - resized_h) // 2
-
-        layer_img.paste(
-            fitted,
-            (paste_x, paste_y),
-            fitted
-        )
-
-        return layer_img
-
-    # WARP ENGINE
-    def run_warp_math(self, layer_data):
-
+            return {}
+        lookup = {}
+        for item in layers_data:
+            if isinstance(item, dict) and item.get("name"):
+                lookup[item["name"]] = item
+        return lookup
+
+    def generate(self) -> Image.Image:
+        """
+        Renders the full PSD layer tree in bottom-to-top z-order with Smart Object
+        design replacements, layer raster masks, clipping masks, and Photoshop blend modes.
+        """
         canvas_w, canvas_h = self.canvas_w, self.canvas_h
-        img_h, img_w = self.user_img.shape[:2]
+        accumulated_canvas = Image.new("RGBA", (canvas_w, canvas_h), (0, 0, 0, 0))
 
-        placed_layer = layer_data.get("placedLayer", {})
-        warp_data = placed_layer.get("warp", {}) or {}
+        flat_layers = get_flat_layer_list(self.psd)
+        fallback_lookup = self._build_fallback_json_lookup()
+        last_base_alpha = None
 
-        # Complex mesh warp (customEnvelopeWarp) if available.
-        if warp_data.get("style") == "custom" and isinstance(warp_data.get("customEnvelopeWarp"), dict):
-            mesh = warp_data["customEnvelopeWarp"].get("meshPoints")
-            if isinstance(mesh, list):
-                h_vals = None
-                v_vals = None
-                for m in mesh:
-                    if not isinstance(m, dict):
-                        continue
-                    t = str(m.get("type", "")).lower()
-                    if t == "horizontal":
-                        h_vals = m.get("values")
-                    elif t == "vertical":
-                        v_vals = m.get("values")
+        for layer in flat_layers:
+            if not getattr(layer, "visible", True):
+                continue
 
-                if isinstance(h_vals, list) and isinstance(v_vals, list) and len(h_vals) >= 16 and len(v_vals) >= 16:
-                    h_pts = [float(v) for v in h_vals]
-                    v_pts = [float(v) for v in v_vals]
+            is_clipped = getattr(layer, "clipping", False)
+            blend_mode = str(layer.blend_mode)
+            opacity = (
+                layer.opacity / 255.0
+                if layer.opacity > 1
+                else float(layer.opacity)
+            )
+            eff_opacity = opacity
 
-                    subdiv = int(max(8, self.mesh_subdiv))
-                    grid_u = np.linspace(0.0, 1.0, subdiv, dtype=np.float32)
-                    grid_v = np.linspace(0.0, 1.0, subdiv, dtype=np.float32)
-                    dst_pts = np.zeros((subdiv, subdiv, 2), dtype=np.float32)
-                    for i, vv in enumerate(grid_v):
-                        for j, uu in enumerate(grid_u):
-                            x, y = self.bezier_calc(float(uu), float(vv), h_pts, v_pts)
-                            dst_pts[i, j] = [x, y]
+            is_so = getattr(layer, "kind", None) == "smartobject"
 
-                    map_x = np.full((canvas_h, canvas_w), -1.0, dtype=np.float32)
-                    map_y = np.full((canvas_h, canvas_w), -1.0, dtype=np.float32)
+            if is_so and self.user_pil is not None:
+                so_data = extract_smart_object_data(
+                    self.psd,
+                    layer,
+                    fallback_layer_json=fallback_lookup.get(layer.name),
+                )
+                lw, lh = so_data["local_size"]
+                local_fitted = fit_design(
+                    self.user_pil,
+                    lw,
+                    lh,
+                    mode=self.fit_mode,
+                    scale=self.scale,
+                    offset_x=self.offset_x,
+                    offset_y=self.offset_y,
+                )
 
-                    # Vectorized piecewise homography fill (much faster than per-pixel Python loops).
-                    for i in range(subdiv - 1):
-                        for j in range(subdiv - 1):
-                            su0, su1 = j / (subdiv - 1), (j + 1) / (subdiv - 1)
-                            sv0, sv1 = i / (subdiv - 1), (i + 1) / (subdiv - 1)
+                layer_rendered = warp_and_place(
+                    local_fitted,
+                    so_data["mesh"],
+                    so_data["trnf_quad"],
+                    so_data["local_size"],
+                    so_data["canvas_size"],
+                    supersample=self.supersample,
+                    subdiv=self.subdiv,
+                )
 
-                            src_q = np.array(
-                                [
-                                    [su0 * img_w, sv0 * img_h],
-                                    [su1 * img_w, sv0 * img_h],
-                                    [su1 * img_w, sv1 * img_h],
-                                    [su0 * img_w, sv1 * img_h],
-                                ],
-                                dtype=np.float32,
+                if self.use_mask:
+                    mask_arr = extract_layer_mask(layer, (canvas_w, canvas_h))
+                    if mask_arr is not None:
+                        arr = np.array(layer_rendered)
+                        arr[..., 3] = (
+                            arr[..., 3].astype(np.float32)
+                            * (mask_arr.astype(np.float32) / 255.0)
+                        ).astype(np.uint8)
+                        layer_rendered = Image.fromarray(arr)
+            else:
+                layer_rendered = Image.new(
+                    "RGBA", (canvas_w, canvas_h), (0, 0, 0, 0)
+                )
+                bbox = layer.bbox
+                try:
+                    topil_img = layer.topil()
+                    if (
+                        topil_img is not None
+                        and bbox
+                        and (bbox[2] > bbox[0])
+                        and (bbox[3] > bbox[1])
+                    ):
+                        if topil_img.mode != "RGBA":
+                            topil_img = topil_img.convert("RGBA")
+                        layer_rendered.paste(
+                            topil_img, (bbox[0], bbox[1]), topil_img
+                        )
+                        eff_opacity = opacity
+                    else:
+                        psd_comp = layer.composite()
+                        if (
+                            psd_comp is not None
+                            and bbox
+                            and (bbox[2] > bbox[0])
+                            and (bbox[3] > bbox[1])
+                        ):
+                            if psd_comp.mode != "RGBA":
+                                psd_comp = psd_comp.convert("RGBA")
+                            layer_rendered.paste(
+                                psd_comp, (bbox[0], bbox[1]), psd_comp
                             )
-
-                            dst_q = np.array(
-                                [
-                                    dst_pts[i, j],
-                                    dst_pts[i, j + 1],
-                                    dst_pts[i + 1, j + 1],
-                                    dst_pts[i + 1, j],
-                                ],
-                                dtype=np.float32,
+                            eff_opacity = 1.0
+                except Exception:
+                    try:
+                        psd_comp = layer.composite()
+                        if (
+                            psd_comp is not None
+                            and bbox
+                            and (bbox[2] > bbox[0])
+                            and (bbox[3] > bbox[1])
+                        ):
+                            if psd_comp.mode != "RGBA":
+                                psd_comp = psd_comp.convert("RGBA")
+                            layer_rendered.paste(
+                                psd_comp, (bbox[0], bbox[1]), psd_comp
                             )
+                            eff_opacity = 1.0
+                    except Exception:
+                        pass
 
-                            H, _ = cv2.findHomography(dst_q, src_q)
-                            if H is None:
-                                continue
+                # Also apply raster mask on non-SO pixel layers if enabled
+                if self.use_mask:
+                    mask_arr = extract_layer_mask(layer, (canvas_w, canvas_h))
+                    if mask_arr is not None:
+                        arr = np.array(layer_rendered)
+                        arr[..., 3] = (
+                            arr[..., 3].astype(np.float32)
+                            * (mask_arr.astype(np.float32) / 255.0)
+                        ).astype(np.uint8)
+                        layer_rendered = Image.fromarray(arr)
 
-                            min_c = np.floor(np.min(dst_q, axis=0)).astype(int)
-                            max_c = np.ceil(np.max(dst_q, axis=0)).astype(int)
-                            min_x, min_y = max(0, int(min_c[0])), max(0, int(min_c[1]))
-                            max_x, max_y = min(canvas_w, int(max_c[0])), min(canvas_h, int(max_c[1]))
-                            if max_x <= min_x or max_y <= min_y:
-                                continue
+            if is_clipped and last_base_alpha is not None:
+                r, g, b, a = layer_rendered.split()
+                new_a = ImageChops.multiply(a, last_base_alpha)
+                layer_rendered = Image.merge("RGBA", (r, g, b, new_a))
+            elif not is_clipped:
+                last_base_alpha = layer_rendered.getchannel("A")
 
-                            local_w = max_x - min_x
-                            local_h = max_y - min_y
+            accumulated_canvas = apply_psd_blend_mode(
+                accumulated_canvas, layer_rendered, blend_mode, eff_opacity
+            )
 
-                            # local polygon mask
-                            quad = (dst_q - np.array([min_x, min_y], dtype=np.float32)).astype(np.int32)
-                            local_mask = np.zeros((local_h, local_w), dtype=np.uint8)
-                            cv2.fillConvexPoly(local_mask, quad, 255)
-                            if not np.any(local_mask):
-                                continue
-
-                            ys, xs = np.mgrid[min_y:max_y, min_x:max_x]
-                            ones = np.ones_like(xs, dtype=np.float32)
-                            pts = np.stack([xs.astype(np.float32), ys.astype(np.float32), ones], axis=-1)
-                            v_src = pts @ H.T
-                            denom = v_src[..., 2]
-                            valid = denom != 0
-                            v_src_x = np.where(valid, v_src[..., 0] / denom, -1.0)
-                            v_src_y = np.where(valid, v_src[..., 1] / denom, -1.0)
-
-                            in_src = (v_src_x >= 0) & (v_src_x < img_w) & (v_src_y >= 0) & (v_src_y < img_h)
-                            inside = (local_mask > 0) & in_src
-                            if not np.any(inside):
-                                continue
-
-                            region_x = map_x[min_y:max_y, min_x:max_x]
-                            region_y = map_y[min_y:max_y, min_x:max_x]
-                            region_x[inside] = v_src_x[inside].astype(np.float32)
-                            region_y[inside] = v_src_y[inside].astype(np.float32)
-
-                    warped = cv2.remap(
-                        self.user_img,
-                        map_x,
-                        map_y,
-                        interpolation=cv2.INTER_LANCZOS4,
-                        borderMode=cv2.BORDER_CONSTANT,
-                        borderValue=(0, 0, 0, 0),
-                    )
-
-                    # Soften alpha edges slightly to blend with the PSD
-                    r, g, b, a = cv2.split(warped)
-                    a = cv2.GaussianBlur(a, (3, 3), 0)
-                    warped = cv2.merge([r, g, b, a])
-
-                    return warped
-
-        # Fallback to simple perspective transform.
-        transform = placed_layer.get("transform", [])
-        if len(transform) != 8:
-            return np.zeros((canvas_h, canvas_w, 4), dtype=np.uint8)
-
-        dst = np.array(
-            [
-                [transform[0], transform[1]],
-                [transform[2], transform[3]],
-                [transform[4], transform[5]],
-                [transform[6], transform[7]],
-            ],
-            dtype=np.float32,
-        )
-
-        src = np.array([[0, 0], [img_w, 0], [img_w, img_h], [0, img_h]], dtype=np.float32)
-
-        matrix = cv2.getPerspectiveTransform(src, dst)
-        warped = cv2.warpPerspective(
-            self.user_img,
-            matrix,
-            (canvas_w, canvas_h),
-            flags=cv2.INTER_LANCZOS4,
-            borderMode=cv2.BORDER_CONSTANT,
-            borderValue=(0, 0, 0, 0),
-        )
-        return warped
-    # BLEND MODES
-    def apply_blend_mode(
-        self,
-        background,
-        foreground,
-        mode
-    ):
-
-        mode = str(mode or "normal").lower().strip()
-
-        if mode == "normal" or mode not in ["multiply", "linear burn", "screen", "linear dodge"]:
-            background.alpha_composite(foreground)
-            return background
-
-        back = np.array(background).astype(np.float32)
-        front = np.array(foreground).astype(np.float32)
-        alpha_f = front[:, :, 3:4] / 255.0
-        rgb_b = back[:, :, :3]
-        rgb_f = front[:, :, :3]
-
-        # For light-blending modes (screen, linear dodge), raw pixel layers copied from the grey/white
-        # background template can introduce a flat grey haze over the design.
-        # We simulate Photoshop's "Blend If" or curves threshold to clear the midtone/shadow haze and keep only highlights.
-        if mode in ["screen", "linear dodge"]:
-            mean_brightness = np.mean(rgb_f)
-            if mean_brightness > 50.0:
-                threshold = mean_brightness
-                denominator = max(1.0, 255.0 - threshold)
-                rgb_f = np.where(rgb_f > threshold, (rgb_f - threshold) * 255.0 / denominator, 0.0)
-
-        if mode == "multiply":
-            blend_rgb = (rgb_f * rgb_b) / 255.0
-        elif mode == "linear burn":
-            blend_rgb = np.clip(rgb_f + rgb_b - 255.0, 0, 255)
-        elif mode == "screen":
-            blend_rgb = 255.0 - ((255.0 - rgb_f) * (255.0 - rgb_b)) / 255.0
-        elif mode == "linear dodge":
-            blend_rgb = np.clip(rgb_f + rgb_b, 0, 255)
-        else:
-            blend_rgb = rgb_f
-
-        res_rgb = (alpha_f * blend_rgb) + ((1 - alpha_f) * rgb_b)
-        alpha_b = back[:, :, 3:4] / 255.0
-        res_alpha = (alpha_f + alpha_b * (1 - alpha_f)) * 255.0
-        res_arr = np.concatenate([res_rgb, res_alpha], axis=2).astype(np.uint8)
-        return Image.fromarray(res_arr)
-
-
-    # APPLY OPACITY
-    def apply_opacity(
-        self,
-        pil_img,
-        opacity
-    ):
-
-        if opacity >= 1.0:
-            return pil_img
-
-        r, g, b, a = pil_img.split()
-
-        lut = [int(i * opacity) for i in range(256)]
-
-        a = a.point(lut)
-
-        return Image.merge(
-            "RGBA",
-            (r, g, b, a)
-        )
+        return accumulated_canvas.convert("RGB")
