@@ -7,7 +7,107 @@ try:
 except Exception:
     Tag = None
 
-# Utility functions to convert psd-tools data structures into plain JSON-serializable formats,
+try:
+    import attr as _attr_module
+except ImportError:
+    _attr_module = None
+
+
+def jsonable(obj, depth=0, max_depth=20, _seen=None):
+    """Recursively converts psd-tools internal structures into plain Python dicts/lists."""
+    if _seen is None:
+        _seen = set()
+    if depth > max_depth:
+        return "<max depth>"
+    if obj is None or isinstance(obj, (str, int, float, bool)):
+        return obj
+    if isinstance(obj, bytes):
+        try:
+            return obj.decode("utf-8", errors="replace")
+        except Exception:
+            return repr(obj)
+    obj_id = id(obj)
+    if obj_id in _seen:
+        return "<circular ref>"
+    if isinstance(obj, dict):
+        _seen.add(obj_id)
+        return {
+            (k.decode("utf-8", "replace") if isinstance(k, bytes) else str(k)): jsonable(
+                v, depth + 1, max_depth, _seen
+            )
+            for k, v in obj.items()
+        }
+    if isinstance(obj, (list, tuple)):
+        _seen.add(obj_id)
+        return [jsonable(v, depth + 1, max_depth, _seen) for v in obj]
+    if _attr_module is not None and _attr_module.has(type(obj)):
+        _seen.add(obj_id)
+        try:
+            out = {"__type__": type(obj).__name__}
+            for f in _attr_module.fields(type(obj)):
+                try:
+                    out[f.name] = jsonable(getattr(obj, f.name), depth + 1, max_depth, _seen)
+                except Exception as e:
+                    out[f.name] = f"<error: {e}>"
+            return out
+        except Exception:
+            pass
+    if hasattr(obj, "value") and not callable(getattr(obj, "value")):
+        try:
+            return jsonable(obj.value, depth + 1, max_depth, _seen)
+        except Exception:
+            pass
+    if hasattr(obj, "__dict__") and vars(obj):
+        _seen.add(obj_id)
+        return jsonable(vars(obj), depth + 1, max_depth, _seen)
+    slots = getattr(obj, "__slots__", None)
+    if slots:
+        _seen.add(obj_id)
+        out = {"__type__": type(obj).__name__}
+        for s in slots:
+            try:
+                out[s] = jsonable(getattr(obj, s), depth + 1, max_depth, _seen)
+            except Exception:
+                pass
+        return out
+    if hasattr(obj, "items"):
+        try:
+            return jsonable(dict(obj.items()), depth + 1, max_depth, _seen)
+        except Exception:
+            pass
+    return str(obj)
+
+
+def resolve(node):
+    """Unwraps psd-tools typed descriptor nodes into clean Python primitives."""
+    if isinstance(node, dict):
+        t = node.get("__type__")
+        if t in ("Double", "Integer", "UnitFloat"):
+            return node["value"]
+        if t == "Enumerated":
+            return node["enum"]
+        if t == "List":
+            return [resolve(x) for x in node["_items"]]
+        if t == "UnitFloats":
+            return node["values"]
+        if t in ("Descriptor", "DescriptorBlock", "DescriptorBlock2"):
+            return {k: resolve(v) for k, v in node["_items"].items()}
+        if t == "ObjectArray":
+            inner = node["_items"]
+            if len(inner) == 1:
+                return resolve(next(iter(inner.values())))
+            return {k: resolve(v) for k, v in inner.items()}
+        if t and "_items" in node:
+            return resolve(node["_items"])
+        if t and "value" in node:
+            return resolve(node["value"])
+        return {k: resolve(v) for k, v in node.items() if k != "__type__"}
+    if isinstance(node, list):
+        return [resolve(x) for x in node]
+    return node
+
+
+# Utility functions to convert psd-tools data structures into plain JSON-serializable formats
 def to_plain(value):
     if isinstance(value, bytes):
         try:
@@ -21,7 +121,6 @@ def to_plain(value):
     if isinstance(value, dict):
         return {str(k): to_plain(v) for k, v in value.items()}
 
-    # Many psd-tools scalar wrappers expose .value and optionally .unit.
     if hasattr(value, "value"):
         try:
             raw_value = getattr(value, "value")
@@ -37,35 +136,30 @@ def to_plain(value):
         except Exception:
             pass
 
-    # Enum-like wrappers (common in PSD descriptors).
     if hasattr(value, "enum"):
         try:
             return sanitize_key(getattr(value, "enum"))
         except Exception:
             pass
 
-    # psd-tools descriptor-like objects often expose .items().
     if hasattr(value, "items"):
         try:
             return {sanitize_key(k): to_plain(v) for k, v in value.items()}
         except Exception:
             pass
 
-    # Generic iterable fallback for list-like descriptor containers.
     if hasattr(value, "__iter__"):
         try:
             return [to_plain(v) for v in value]
         except Exception:
             pass
 
-    # Named tuple / dataclass style conversion.
     if hasattr(value, "_asdict"):
         try:
             return {str(k): to_plain(v) for k, v in value._asdict().items()}
         except Exception:
             pass
 
-    # Generic object fallback.
     if hasattr(value, "__dict__"):
         try:
             return {
@@ -78,7 +172,7 @@ def to_plain(value):
 
     return str(value)
 
-# Some PSD keys are byte strings or have inconsistent naming; this function normalizes them to clean strings.
+
 def sanitize_key(key):
     if isinstance(key, bytes):
         try:
@@ -88,7 +182,6 @@ def sanitize_key(key):
     else:
         key = str(key)
 
-    # Converts strings like "b'warpStyle'" to "warpStyle".
     if key.startswith("b'") and key.endswith("'"):
         key = key[2:-1]
     elif key.startswith('b"') and key.endswith('"'):
@@ -115,6 +208,8 @@ WARP_KEY_MAP = {
     "warpRotate": "rotate",
     "uOrder": "uOrder",
     "vOrder": "vOrder",
+    "deformNumRows": "deformNumRows",
+    "deformNumCols": "deformNumCols",
     "bounds": "bounds",
     "customEnvelopeWarp": "customEnvelopeWarp",
 }
@@ -149,6 +244,7 @@ WARP_STYLE_MAP = {
     "warpInflate": "inflate",
     "warpWave": "wave",
     "warpShear": "shear",
+    "warpCylinder": "cylinder",
 }
 
 
@@ -157,7 +253,7 @@ WARP_ROTATE_MAP = {
     "Vrtc": "vertical",
 }
 
-# Normalization functions for warp and mesh data, which can be complex nested structures with various naming conventions and formats.
+
 def as_number_list(values):
     out = []
     if isinstance(values, dict) and "values" in values:
@@ -173,7 +269,7 @@ def as_number_list(values):
             continue
     return out
 
-# Normalizes warp bounds which can be in various formats (dict with value/unit, plain number, etc.) into a consistent dict format.
+
 def normalize_bound(value):
     if isinstance(value, dict):
         val = value.get("value") if "value" in value else value
@@ -186,7 +282,7 @@ def normalize_bound(value):
         return {"value": float(value), "units": "Pixels"}
     return {"value": to_plain(value), "units": "Pixels"}
 
-# Normalizes mesh points which can be in various formats (list of dicts, dict with Hrzn/Vrtc keys, etc.) into a consistent list of dicts with type and values.
+
 def normalize_mesh_points(raw_mesh):
     if isinstance(raw_mesh, list):
         normalized = []
@@ -217,7 +313,7 @@ def normalize_mesh_points(raw_mesh):
         output.append({"type": "vertical", "values": vertical})
     return output if output else None
 
-# Normalizes the warp data structure, which can be a complex nested dict with various naming conventions, into a consistent format with known keys and sensible defaults.
+
 def normalize_warp(raw_warp):
     if not isinstance(raw_warp, dict):
         return raw_warp
@@ -232,13 +328,12 @@ def normalize_warp(raw_warp):
                 val = v.get("value")
             else:
                 val = to_plain(v)
-            
-            # Apply enum string mappings
+
             if dst == "style":
                 val = WARP_STYLE_MAP.get(sanitize_key(val), val)
             elif dst == "rotate":
                 val = WARP_ROTATE_MAP.get(sanitize_key(val), val)
-            
+
             out[dst] = val
 
     bounds = cleaned.get("bounds")
@@ -251,15 +346,20 @@ def normalize_warp(raw_warp):
 
     custom = cleaned.get("customEnvelopeWarp")
     if isinstance(custom, dict):
-        mesh = None
+        env_out = {}
         for ck, cv in custom.items():
-            if sanitize_key(ck) == "meshPoints":
+            s_ck = sanitize_key(ck)
+            if s_ck == "meshPoints":
                 mesh = normalize_mesh_points(to_plain(cv))
-                break
-        if mesh:
-            out["customEnvelopeWarp"] = {"meshPoints": mesh}
+                if mesh:
+                    env_out["meshPoints"] = mesh
+            elif s_ck == "quiltSliceX":
+                env_out["quiltSliceX"] = as_number_list(to_plain(cv))
+            elif s_ck == "quiltSliceY":
+                env_out["quiltSliceY"] = as_number_list(to_plain(cv))
+        if env_out:
+            out["customEnvelopeWarp"] = env_out
 
-    # sensible defaults for known warp fields
     if "style" not in out:
         out["style"] = "custom" if "customEnvelopeWarp" in out else "none"
     if "value" not in out:
@@ -270,10 +370,18 @@ def normalize_warp(raw_warp):
         out["perspectiveOther"] = 0
     if "rotate" not in out:
         out["rotate"] = "horizontal"
+    if "deformNumRows" not in out:
+        out["deformNumRows"] = 4
+    if "deformNumCols" not in out:
+        out["deformNumCols"] = 4
+    if "uOrder" not in out:
+        out["uOrder"] = 4
+    if "vOrder" not in out:
+        out["vOrder"] = 4
 
     return out
 
-# Flatten a 3x3 affine transform matrix into a list of 8 values (excluding the last row which is always [0, 0, 1]) for easier JSON serialization and compatibility with common PSD transform representations.
+
 def flatten_transform(transform):
     if transform is None:
         return None
@@ -289,14 +397,14 @@ def flatten_transform(transform):
             return flat
     return None
 
-# Safe attribute access with default fallback, to handle cases where certain PSD layer attributes may not be present or accessible without throwing exceptions.
+
 def get_attr(obj, name, default=None):
     try:
         return getattr(obj, name)
     except Exception:
         return default
 
-# Normalizes opacity values which can be in various formats (0..1, 0..255, None) into a consistent float value between 0 and 1.
+
 def normalize_opacity(raw_opacity):
     if raw_opacity is None:
         return 1.0
@@ -304,17 +412,16 @@ def normalize_opacity(raw_opacity):
         val = float(raw_opacity)
     except Exception:
         return 1.0
-    # Some APIs expose opacity in 0..1, others in 0..255.
     return val / 255.0 if val > 1.0 else val
 
-# Safe integer conversion with default fallback, to handle cases where numeric attributes may be in unexpected formats or missing.
+
 def safe_int(value, default=0):
     try:
         return int(value)
     except Exception:
         return int(default)
 
-# Recursive search through nested dicts and lists to find the first occurrence of any of the specified keys, which is useful for extracting data from complex PSD descriptor structures where the relevant data may be nested under various levels and naming conventions.
+
 def first_recursive_key(data, keys):
     normalized_keys = {sanitize_key(k) for k in keys}
     if isinstance(data, dict):
@@ -331,8 +438,75 @@ def first_recursive_key(data, keys):
                 return found
     return None
 
-# Extracts placed layer data from a PSD layer, handling various possible attribute names and structures that may contain the relevant information about the placed/smart object, including its transform, warp, resolution, and other properties. This function is designed to be robust against different versions of psd-tools and variations in PSD file structures.
+
 def extract_placed_layer_data(layer):
+    """Extracts Smart Object transform, intrinsic size (Sz), and warp/quiltWarp mesh data."""
+    result = {}
+    placed_found = False
+
+    # 1. Inspect raw tagged blocks first using psd-processing-tinker's exact resolver
+    tagged_blocks = getattr(getattr(layer, "_record", None), "tagged_blocks", None) or getattr(
+        layer, "tagged_blocks", None
+    )
+    so_block = None
+    if tagged_blocks is not None and Tag is not None:
+        for tag_key in (
+            getattr(Tag, "SMART_OBJECT_LAYER_DATA1", None),
+            getattr(Tag, "SMART_OBJECT_LAYER_DATA2", None),
+            getattr(Tag, "PLACED_LAYER2", None),
+            getattr(Tag, "PLACED_LAYER1", None),
+        ):
+            if tag_key is not None and tag_key in tagged_blocks:
+                so_block = tagged_blocks[tag_key]
+                break
+
+    if so_block is not None:
+        try:
+            block_payload = getattr(so_block, "data", so_block)
+            resolved_top = resolve(jsonable(block_payload))
+            resolved = (
+                resolved_top.get("data", resolved_top)
+                if isinstance(resolved_top, dict)
+                else {}
+            )
+            if isinstance(resolved, dict):
+                placed_found = True
+                trnf = resolved.get("Trnf")
+                if trnf is not None:
+                    flat = flatten_transform(trnf)
+                    if flat:
+                        result["transform"] = flat
+
+                sz = resolved.get("Sz  ") or resolved.get("Sz")
+                if isinstance(sz, dict):
+                    w_val = sz.get("Wdth")
+                    h_val = sz.get("Hght")
+                    if w_val is not None and h_val is not None:
+                        result["width"] = float(w_val)
+                        result["height"] = float(h_val)
+
+                quilt = resolved.get("quiltWarp")
+                warp_desc = resolved.get("warp")
+
+                # Prefer quiltWarp when it contains custom multi-slice / cylindrical warp
+                active_warp = None
+                if isinstance(quilt, dict) and (
+                    quilt.get("warpStyle") == "warpCustom" or "customEnvelopeWarp" in quilt
+                ):
+                    active_warp = quilt
+                elif isinstance(warp_desc, dict):
+                    active_warp = warp_desc
+                elif isinstance(quilt, dict):
+                    active_warp = quilt
+
+                if active_warp is not None:
+                    result["warp"] = normalize_warp(active_warp)
+                if isinstance(quilt, dict):
+                    result["quiltWarp"] = normalize_warp(quilt)
+        except Exception:
+            pass
+
+    # 2. Also check high-level psd-tools attributes if needed
     candidates = []
     for attr in ("placed_layer", "placedLayer", "smart_object", "_placed_layer"):
         try:
@@ -342,18 +516,8 @@ def extract_placed_layer_data(layer):
         if obj is not None:
             candidates.append(obj)
 
-    # Try to use layer-level transform as well (sometimes present directly on layer).
-    try:
-        layer_transform = getattr(layer, "transform", None)
-    except Exception:
-        layer_transform = None
-
-    result = {}
-    placed_found = False
-
     for placed in candidates:
         placed_found = True
-
         for src_attr, dst_key in (
             ("id", "id"),
             ("placed", "placed"),
@@ -366,6 +530,8 @@ def extract_placed_layer_data(layer):
             ("compInfo", "compInfo"),
             ("warp", "warp"),
         ):
+            if dst_key in result:
+                continue
             try:
                 val = getattr(placed, src_attr, None)
             except Exception:
@@ -373,18 +539,23 @@ def extract_placed_layer_data(layer):
             if val is not None:
                 result[dst_key] = to_plain(val)
 
-        placed_transform = None
-        try:
-            placed_transform = getattr(placed, "transform", None)
-        except Exception:
-            placed_transform = None
+        if "transform" not in result:
+            try:
+                placed_transform = getattr(placed, "transform", None)
+            except Exception:
+                placed_transform = None
+            flat = flatten_transform(placed_transform)
+            if flat:
+                result["transform"] = flat
 
-        flat = flatten_transform(placed_transform)
-        if flat:
-            result["transform"] = flat
+    if not placed_found:
+        return None
 
-    # Fallback transform order: placed -> layer -> bounds
     if "transform" not in result:
+        try:
+            layer_transform = getattr(layer, "transform", None)
+        except Exception:
+            layer_transform = None
         flat = flatten_transform(layer_transform)
         if flat:
             result["transform"] = flat
@@ -397,76 +568,23 @@ def extract_placed_layer_data(layer):
             float(layer.left), float(layer.bottom),
         ]
 
-    if "warp" in result:
-        result["warp"] = normalize_warp(to_plain(result.get("warp")))
+    if "warp" in result and isinstance(result["warp"], dict):
+        result["warp"] = normalize_warp(result["warp"])
 
-    # Keep compatibility with known working schema.
     if "resolution" in result and isinstance(result["resolution"], (int, float)):
         result["resolution"] = {
             "value": float(result["resolution"]),
             "units": "Density",
         }
 
-    if not placed_found:
-        # Fallback: try tagged block smart-object data descriptors.
-        tb = None
-        try:
-            tb = getattr(layer, "tagged_blocks", None)
-        except Exception:
-            tb = None
-
-        raw_candidates = []
-        if tb is not None and Tag is not None:
-            for tag_name in (
-                "SMART_OBJECT_LAYER_DATA1",
-                "SMART_OBJECT_LAYER_DATA2",
-                "PLACED_LAYER1",
-                "PLACED_LAYER2",
-            ):
-                tag = getattr(Tag, tag_name, None)
-                if tag is None:
-                    continue
-                try:
-                    block_data = tb.get_data(tag)
-                except Exception:
-                    block_data = None
-                if block_data is not None:
-                    raw_candidates.append(to_plain(block_data))
-
-        if raw_candidates:
-            tagged = raw_candidates[0]
-            if isinstance(tagged, dict):
-                # Best effort mapping of potential transform keys.
-                tr = first_recursive_key(tagged, {"transform", "Trnf", "nonAffineTransform"})
-                if tr is not None:
-                    flat = flatten_transform(tr)
-                    if flat:
-                        result["transform"] = flat
-                warp_value = first_recursive_key(tagged, {"warp", "warpData", "warp_data"})
-                if warp_value is not None:
-                    result["warp"] = normalize_warp(to_plain(warp_value))
-                # Keep raw descriptor for debugging and future key-mapping.
-                result["rawTaggedBlock"] = tagged
-            else:
-                result["rawTaggedBlock"] = tagged
-
-            if "transform" not in result:
-                result["transform"] = [
-                    float(layer.left), float(layer.top),
-                    float(layer.right), float(layer.top),
-                    float(layer.right), float(layer.bottom),
-                    float(layer.left), float(layer.bottom),
-                ]
-
-            return result
-
-        return None
-
     return result
 
-# Recursive search through nested dicts and lists to find the first occurrence of any of the specified keys, which is useful for extracting data from complex PSD descriptor structures where the relevant data may be nested under various levels and naming conventions.
+
 def scan_layers(container, output):
     for layer in container:
+        if hasattr(layer, "is_group") and layer.is_group():
+            scan_layers(layer, output)
+            continue
 
         left = safe_int(get_attr(layer, "left", 0), 0)
         top = safe_int(get_attr(layer, "top", 0), 0)
@@ -516,6 +634,7 @@ def scan_layers(container, output):
             "transparencyProtected": transparency_protected,
             "hidden": not bool(get_attr(layer, "visible", True)),
             "name": str(get_attr(layer, "name", "")),
+            "kind": str(get_attr(layer, "kind", "")),
             "id": layer_id,
             "blendClippendElements": bool(get_attr(layer, "blend_clipped_elements", True)),
             "blendInteriorElements": bool(get_attr(layer, "blend_interior_elements", False)),
@@ -527,7 +646,6 @@ def scan_layers(container, output):
             "canvas": {},
         }
 
-        # Optional compatibility field used by some PSD exports.
         name_source = get_attr(layer, "name_source", None)
         if name_source is not None:
             data["nameSource"] = str(name_source)
@@ -538,11 +656,7 @@ def scan_layers(container, output):
 
         output.append(data)
 
-        # recursive group scan
-        if layer.is_group():
-            scan_layers(layer, output)
 
-# Main function to extract mesh data from a PSD file and save it as JSON. It loads the PSD, scans through its layers recursively, extracts relevant data including placed layer information, and saves the structured output to a JSON file.
 def extract_psd_to_json(psd_path, save_path="auto_mesh.json"):
     psd = PSDImage.open(psd_path)
 

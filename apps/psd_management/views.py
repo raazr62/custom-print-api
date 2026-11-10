@@ -162,6 +162,14 @@ class PreviewPSDView(APIView):
             "back": back_image,
         }
 
+        # Optional placement / fitting parameters (matching psd-processing-tinker)
+        fit_mode = request.data.get("fit_mode", "fill")
+        raw_use_mask = request.data.get("use_mask", True)
+        use_mask = str(raw_use_mask).lower() not in ("false", "0", "no")
+        default_scale = request.data.get("scale")
+        default_offset_x = request.data.get("offset_x")
+        default_offset_y = request.data.get("offset_y")
+
         output_dir = os.path.join(settings.MEDIA_ROOT, "generated")
         os.makedirs(output_dir, exist_ok=True)
 
@@ -176,24 +184,34 @@ class PreviewPSDView(APIView):
                     status_code=400,
                 )
 
-            if not psd_obj.mesh_json:
-                return error(
-                    message=f"Mesh data not ready yet for PSD id {psd_obj.id}.",
-                    errors=None,
-                    status_code=400,
-                )
+            side_key = (psd_obj.psd_name or "front").lower()
 
-            # Select image based on PSD name
-            user_image = image_mapping.get(psd_obj.psd_name.lower())
+            # Select image based on PSD name (fallback to whichever image was uploaded if single-sided)
+            user_image = image_mapping.get(side_key)
+            if not user_image and len(psds) == 1:
+                user_image = front_image or back_image
 
             # Skip if user didn't upload the required image
             if not user_image:
                 continue
 
+            # Reset file pointer in case the same uploaded file is used across multiple PSDs
+            if hasattr(user_image, "seek"):
+                user_image.seek(0)
+
+            scale = request.data.get(f"{side_key}_scale", default_scale)
+            offset_x = request.data.get(f"{side_key}_offset_x", default_offset_x)
+            offset_y = request.data.get(f"{side_key}_offset_y", default_offset_y)
+
             engine = MockupEngine(
                 psd_path=psd_obj.psd_file.path,
                 mesh_json=psd_obj.mesh_json,
                 user_image=user_image,
+                fit_mode=fit_mode,
+                use_mask=use_mask,
+                scale=scale,
+                offset_x=offset_x,
+                offset_y=offset_y,
             )
 
             final_image = engine.generate()
@@ -289,17 +307,27 @@ class GenerateMockupView(APIView):
             if not psd_obj.psd_file:
                 return error(message="PSD file is missing.", errors=None, status_code=400)
 
-            if not psd_obj.mesh_json:
-                return error(message="PSD does not have mesh JSON data.", errors=None, status_code=400)
             image = request.FILES.get("image")
 
             if not image:
                 return error(message="Image required", errors=None, status_code=400)
 
+            fit_mode = request.data.get("fit_mode", "fill")
+            raw_use_mask = request.data.get("use_mask", True)
+            use_mask = str(raw_use_mask).lower() not in ("false", "0", "no")
+            scale = request.data.get("scale")
+            offset_x = request.data.get("offset_x")
+            offset_y = request.data.get("offset_y")
+
             engine = MockupEngine(
                 psd_path=psd_obj.psd_file.path,
                 mesh_json=psd_obj.mesh_json,
-                user_image=image
+                user_image=image,
+                fit_mode=fit_mode,
+                use_mask=use_mask,
+                scale=scale,
+                offset_x=offset_x,
+                offset_y=offset_y,
             )
 
             final_image = engine.generate()

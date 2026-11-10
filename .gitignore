@@ -136,7 +136,6 @@ celerybeat.pid
 *.sage.py
 
 # Environments
-.env
 .envrc
 .venv
 env/
@@ -203,7 +202,6 @@ __marimo__/
 .streamlit/secrets.toml
 staticfiles/
 serviceAccountKey.json
-.env
 media/generated/
 media/psd_previews/
 media/psds/
@@ -212,3 +210,5 @@ media/
 
 branch_structure.json
 temp_interactive_push.bat
+config.bat
+node_modules
