@@ -575,6 +575,22 @@ def normalize_white_point(
     return Image.fromarray(np.clip(np.round(arr), 0, 255).astype(np.uint8))
 
 
+def ink_coverage_alpha(layer_rendered: Image.Image) -> Image.Image:
+    """
+    Clipping base for layers clipped to a Multiply / Linear Burn design.
+
+    Mockup PSDs often clip a texture or shadow layer (e.g. a Multiply copy of
+    the fabric) to the design smart object. Clipping normally follows the
+    design's alpha, so an opaque white background — which prints "no ink" —
+    still receives that texture and shows as a darker box. Here the clip
+    follows ink instead: alpha * (255 - darkest channel) / 255, so white gets
+    no texture and saturated or dark artwork keeps it.
+    """
+    arr = np.array(layer_rendered.convert("RGBA")).astype(np.float32)
+    ink = (255.0 - arr[..., :3].min(axis=-1)) / 255.0
+    return Image.fromarray(np.clip(np.round(arr[..., 3] * ink), 0, 255).astype(np.uint8), "L")
+
+
 def lift_paper_white(
     design_img: Image.Image,
     min_level: float = 215.0,
@@ -871,6 +887,7 @@ class MockupEngine:
         subdiv=16,
         white_point=(235.0, 250.0),
         lift_paper=True,
+        clip_to_ink=True,
     ):
         """
         white_point: (low, high) ramp used by normalize_white_point() on
@@ -878,10 +895,13 @@ class MockupEngine:
         (Multiply / Linear Burn). Pass None to disable.
         lift_paper: before that ramp, map the design's off-white background
         to pure white via lift_paper_white() so no faint box remains.
+        clip_to_ink: layers clipped to such a design (texture / shadow layers)
+        follow its ink coverage instead of its alpha (see ink_coverage_alpha()).
         """
         self.psd = PSDImage.open(psd_path)
         self.white_point = white_point
         self.lift_paper = lift_paper
+        self.clip_to_ink = clip_to_ink
         self.mesh_json = mesh_json
         self.fit_mode = fit_mode
         self.use_mask = use_mask
@@ -1051,7 +1071,15 @@ class MockupEngine:
                 new_a = ImageChops.multiply(a, last_base_alpha)
                 layer_rendered = Image.merge("RGBA", (r, g, b, new_a))
             elif not is_clipped:
-                last_base_alpha = layer_rendered.getchannel("A")
+                if (
+                    self.clip_to_ink
+                    and is_so
+                    and self.user_pil is not None
+                    and normalize_blend_mode(blend_mode) in WHITE_TRANSPARENT_BLEND_MODES
+                ):
+                    last_base_alpha = ink_coverage_alpha(layer_rendered)
+                else:
+                    last_base_alpha = layer_rendered.getchannel("A")
 
             accumulated_canvas = apply_psd_blend_mode(
                 accumulated_canvas, layer_rendered, blend_mode, eff_opacity
