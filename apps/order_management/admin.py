@@ -2,7 +2,7 @@ import json
 from django.contrib import admin
 from django.utils.html import format_html
 from unfold.admin import ModelAdmin, TabularInline
-from .models import Cart, CartItem, Order, OrderItem
+from .models import Cart, CartItem, Order, OrderItem, OrderStatusHistory
 
 
 def render_image_badge(url, label, border_color="#007bff"):
@@ -146,6 +146,19 @@ class OrderItemInline(TabularInline):
         return f"${obj.subtotal:.2f}"
 
 
+class OrderStatusHistoryInline(TabularInline):
+    """Read-only log of every status the order went through."""
+    model = OrderStatusHistory
+    extra = 0
+    can_delete = False
+    fields = ('status', 'created_at', 'changed_by', 'note')
+    readonly_fields = fields
+    verbose_name_plural = 'Status timeline'
+
+    def has_add_permission(self, request, obj=None):
+        return False
+
+
 @admin.register(Order)
 class OrderAdmin(ModelAdmin):
     list_display = (
@@ -159,8 +172,13 @@ class OrderAdmin(ModelAdmin):
     list_filter = ('status', 'created_at')
     search_fields = ('order_number', 'user__email', 'user__username', 'shipping_address')
     list_editable = ('status',)
-    inlines = [OrderItemInline]
+    inlines = [OrderStatusHistoryInline, OrderItemInline]
     readonly_fields = ('order_number', 'created_at', 'updated_at')
+
+    def save_model(self, request, obj, form, change):
+        # Status rules are checked in Order.clean(); here we only record who made the change.
+        obj._changed_by = request.user
+        super().save_model(request, obj, form, change)
 
     @admin.display(description='Total Price')
     def total_price_display(self, obj):

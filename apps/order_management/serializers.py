@@ -347,8 +347,71 @@ class OrderItemSerializer(serializers.ModelSerializer):
         return fallback_urls
 
 
-class OrderSerializer(serializers.ModelSerializer):
+TIMELINE_STEPS = [
+    ('placed', 'Placed'),
+    (Order.Status.PROCESSING, 'Processing'),
+    (Order.Status.OUT_FOR_DELIVERY, 'Out for delivery'),
+    (Order.Status.DELIVERED, 'Delivered'),
+]
+# How far along the steps above each status is (index of the current step).
+STEP_INDEX = {
+    Order.Status.PENDING_PAYMENT: 0,
+    Order.Status.PROCESSING: 1,
+    Order.Status.OUT_FOR_DELIVERY: 2,
+    Order.Status.DELIVERED: 3,
+}
+
+
+def build_order_timeline(order):
+    """
+    Steps for the progress tracker: [{key, label, completed, current, date}].
+    `date` is when the order first reached that step (null for steps not reached,
+    or for steps an old order passed before history was recorded).
+    """
+    reached_at = {}
+    for entry in order.status_history.all():  # prefetched by the views
+        reached_at.setdefault(entry.status, entry.created_at)
+
+    if order.status == Order.Status.CANCELLED:
+        # Show the steps the order really reached, then the cancellation.
+        reached = {k for k in reached_at if k in STEP_INDEX}
+        last = max((STEP_INDEX[k] for k in reached), default=0)
+        steps = [
+            {'key': key, 'label': label, 'completed': True, 'current': False,
+             'date': order.created_at if key == 'placed' else reached_at.get(key)}
+            for i, (key, label) in enumerate(TIMELINE_STEPS) if i <= last
+        ]
+        steps.append({'key': 'cancelled', 'label': 'Cancelled', 'completed': True, 'current': True,
+                      'date': reached_at.get(Order.Status.CANCELLED)})
+        return steps
+
+    current = STEP_INDEX.get(order.status, 0)
+    return [
+        {
+            'key': key,
+            'label': label,
+            'completed': i <= current,
+            'current': i == current,
+            'date': order.created_at if key == 'placed' else (reached_at.get(key) if i <= current else None),
+        }
+        for i, (key, label) in enumerate(TIMELINE_STEPS)
+    ]
+
+
+class OrderTimelineMixin(serializers.Serializer):
+    status_label = serializers.CharField(source='get_status_display', read_only=True)
+    timeline = serializers.SerializerMethodField()
+
+    def get_timeline(self, obj):
+        return [
+            {**step, 'date': step['date'].isoformat() if step['date'] else None}
+            for step in build_order_timeline(obj)
+        ]
+
+
+class OrderSerializer(OrderTimelineMixin, serializers.ModelSerializer):
     items = OrderItemSerializer(many=True, read_only=True)
+    items_count = serializers.SerializerMethodField()
 
     class Meta:
         model = Order
@@ -358,12 +421,38 @@ class OrderSerializer(serializers.ModelSerializer):
             'user',
             'total_price',
             'status',
+            'status_label',
+            'timeline',
             'shipping_address',
             'notes',
             'items',
+            'items_count',
             'created_at',
             'updated_at'
         ]
+
+    def get_items_count(self, obj):
+        return sum(item.quantity for item in obj.items.all())
+
+
+class TrackOrderItemSerializer(serializers.ModelSerializer):
+    name = serializers.SerializerMethodField()
+
+    class Meta:
+        model = OrderItem
+        fields = ['name', 'quantity', 'size']
+
+    def get_name(self, obj):
+        return obj.product_name or (obj.product.name if obj.product else "Product")
+
+
+class TrackOrderSerializer(OrderTimelineMixin, serializers.ModelSerializer):
+    """Public tracking result: status only. No address, prices, images or customer data."""
+    items = TrackOrderItemSerializer(many=True, read_only=True)
+
+    class Meta:
+        model = Order
+        fields = ['order_number', 'status', 'status_label', 'timeline', 'items', 'created_at', 'updated_at']
 
 
 class CheckoutSerializer(serializers.Serializer):
@@ -390,7 +479,7 @@ class CheckoutSerializer(serializers.Serializer):
             total_price=total_price,
             shipping_address=self.validated_data.get('shipping_address', ''),
             notes=self.validated_data.get('notes', ''),
-            status='pending'
+            status=Order.Status.PENDING_PAYMENT
         )
 
         for item in cart_items:

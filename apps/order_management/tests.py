@@ -67,3 +67,119 @@ class OrderManagementAPITestCase(APITestCase):
         p9.is_top_selling = True
         with self.assertRaises(ValidationError):
             p9.save()
+
+
+import re as _re
+
+from django.contrib.auth import get_user_model
+from django.core.cache import cache
+from django.forms import modelform_factory
+
+from .models import OrderStatusHistory, get_order_by_reference
+
+S = Order.Status
+
+
+class OrderLifecycleTests(APITestCase):
+
+    def setUp(self):
+        cache.clear()  # reset throttling between tests
+        User = get_user_model()
+        self.owner = User.objects.create_user(email="owner@test.com", password="pass12345")
+        self.other = User.objects.create_user(email="other@test.com", password="pass12345")
+        self.product = Product.objects.create(name="Tote Bag", price=25.00)
+        self.order = Order.objects.create(user=self.owner, total_price=50, shipping_address="Secret street 1")
+        OrderItem.objects.create(order=self.order, product=self.product, product_name="Tote Bag", quantity=2, price=25)
+
+    # ── order number ────────────────────────────────────────────────────
+    def test_order_number_is_6_chars_letters_and_digits(self):
+        for _ in range(30):
+            number = Order.objects.create(total_price=1).order_number
+            self.assertRegex(number, r"^[A-Z2-9]{6}$")
+            self.assertTrue(_re.search(r"[A-Z]", number) and _re.search(r"\d", number))
+            self.assertFalse(set(number) & set("01OIL"))
+
+    def test_lookup_accepts_lowercase_and_hash(self):
+        ref = self.order.order_number
+        self.assertEqual(get_order_by_reference(f"  #{ref.lower()} "), self.order)
+        self.assertEqual(get_order_by_reference(str(self.order.id)), self.order)
+
+    # ── lifecycle ───────────────────────────────────────────────────────
+    def test_new_order_awaits_payment_and_is_logged(self):
+        self.assertEqual(self.order.status, S.PENDING_PAYMENT)
+        self.assertEqual(list(self.order.status_history.values_list("status", flat=True)), [S.PENDING_PAYMENT])
+
+    def test_full_lifecycle_is_logged_in_order(self):
+        for status_ in (S.PROCESSING, S.OUT_FOR_DELIVERY, S.DELIVERED):
+            self.order.set_status(status_, changed_by=self.owner)
+        self.assertEqual(
+            list(self.order.status_history.values_list("status", flat=True)),
+            [S.PENDING_PAYMENT, S.PROCESSING, S.OUT_FOR_DELIVERY, S.DELIVERED],
+        )
+
+    def test_invalid_transitions_rejected(self):
+        with self.assertRaises(ValidationError):
+            self.order.set_status(S.DELIVERED)  # skipping steps
+        self.order.set_status(S.CANCELLED)
+        with self.assertRaises(ValidationError):
+            self.order.set_status(S.PROCESSING)  # cancelled is final
+        self.order.refresh_from_db()
+        self.assertEqual(self.order.status, S.CANCELLED)
+
+    def test_admin_form_blocks_invalid_status_change(self):
+        Form = modelform_factory(Order, fields=["status"])
+        self.assertFalse(Form({"status": S.DELIVERED}, instance=Order.objects.get(pk=self.order.pk)).is_valid())
+        self.assertTrue(Form({"status": S.PROCESSING}, instance=Order.objects.get(pk=self.order.pk)).is_valid())
+
+    # ── customer API ────────────────────────────────────────────────────
+    def test_owner_sees_order_with_timeline(self):
+        self.order.set_status(S.PROCESSING)
+        self.client.force_authenticate(self.owner)
+        data = self.client.get(reverse("order-detail", args=[self.order.order_number])).data["data"]
+        self.assertEqual(data["status_label"], "Processing")
+        self.assertEqual(data["items_count"], 2)
+        steps = {s["key"]: s for s in data["timeline"]}
+        self.assertEqual([s["key"] for s in data["timeline"]], ["placed", "processing", "out_for_delivery", "delivered"])
+        self.assertTrue(steps["processing"]["current"] and steps["processing"]["date"])
+        self.assertFalse(steps["delivered"]["completed"])
+
+    def test_other_user_cannot_see_order(self):
+        self.client.force_authenticate(self.other)
+        for ref in (self.order.order_number, str(self.order.id)):
+            self.assertEqual(self.client.get(reverse("order-detail", args=[ref])).status_code, 404)
+        self.assertEqual(self.client.get(reverse("order-list")).data["data"], [])
+
+    def test_list_filter_by_status(self):
+        self.client.force_authenticate(self.owner)
+        url = reverse("order-list")
+        self.assertEqual(len(self.client.get(url, {"status": "processing"}).data["data"]), 0)
+        self.assertEqual(len(self.client.get(url, {"status": "pending_payment,processing"}).data["data"]), 1)
+
+    # ── public tracking ─────────────────────────────────────────────────
+    def test_anyone_can_track_by_order_number_without_personal_data(self):
+        self.order.set_status(S.PROCESSING)
+        self.order.set_status(S.OUT_FOR_DELIVERY)
+        res = self.client.get(reverse("order-track", args=[self.order.order_number.lower()]),
+                              HTTP_AUTHORIZATION="Bearer expired.or.invalid")
+        self.assertEqual(res.status_code, 200)
+        data = res.data["data"]
+        self.assertEqual(data["status"], S.OUT_FOR_DELIVERY)
+        self.assertEqual(data["items"], [{"name": "Tote Bag", "quantity": 2, "size": None}])
+        flat = str(data)
+        for private in ("Secret street", "owner@test.com", "total_price", "shipping_address"):
+            self.assertNotIn(private, flat)
+
+    def test_track_unknown_number_404(self):
+        self.assertEqual(self.client.get(reverse("order-track", args=["ZZZ999"])).status_code, 404)
+
+    def test_track_is_rate_limited(self):
+        url = reverse("order-track", args=["ZZZ999"])
+        codes = [self.client.get(url).status_code for _ in range(21)]
+        self.assertEqual(codes[-1], 429)
+
+    def test_cancelled_timeline_shows_reached_steps_then_cancelled(self):
+        self.order.set_status(S.PROCESSING)
+        self.order.set_status(S.CANCELLED)
+        data = self.client.get(reverse("order-track", args=[self.order.order_number])).data["data"]
+        self.assertEqual([s["key"] for s in data["timeline"]], ["placed", "processing", "cancelled"])
+        self.assertTrue(data["timeline"][-1]["current"])
