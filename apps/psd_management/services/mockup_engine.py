@@ -529,6 +529,52 @@ def fit_design(
     return canvas
 
 
+def _premultiply(rgba: np.ndarray) -> np.ndarray:
+    """uint8 straight RGBA -> float32 premultiplied RGBA (0..255)."""
+    out = rgba.astype(np.float32)
+    out[..., :3] *= out[..., 3:4] / 255.0
+    return out
+
+
+def _unpremultiply(rgba: np.ndarray) -> np.ndarray:
+    """float32 premultiplied RGBA -> uint8 straight RGBA."""
+    alpha = np.clip(rgba[..., 3:4], 0.0, 255.0)
+    # Cubic interpolation can overshoot; premultiplied colour can't exceed alpha.
+    rgb = np.clip(rgba[..., :3], 0.0, alpha)
+    safe_alpha = np.where(alpha > 0.0, alpha, 1.0)
+    rgb = np.where(alpha > 0.0, rgb * 255.0 / safe_alpha, 0.0)
+    out = np.concatenate([rgb, alpha], axis=-1)
+    return np.clip(np.round(out), 0, 255).astype(np.uint8)
+
+
+# Blend modes in which pure white leaves the base unchanged ("prints no ink").
+WHITE_TRANSPARENT_BLEND_MODES = {"multiply", "linear burn", "linearburn"}
+
+
+def normalize_white_point(
+    design_img: Image.Image, low: float = 235.0, high: float = 250.0
+) -> Image.Image:
+    """
+    Push near-white pixels to pure white with a smooth ramp.
+
+    In Multiply / Linear Burn only pure 255 disappears; JPEG or photographed
+    "white" backgrounds (~240-254) would otherwise leave a faint grey box.
+    A pixel is lifted according to its darkest channel, so saturated colours
+    (yellow, light blue, ...) are left untouched and only near-neutral light
+    pixels move. Pixels darker than `low` are unchanged; at `high` and above
+    they become pure white.
+    """
+    if high <= low:
+        return design_img
+    arr = np.array(design_img.convert("RGBA")).astype(np.float32)
+    rgb = arr[..., :3]
+    darkest = rgb.min(axis=-1, keepdims=True)
+    t = np.clip((darkest - low) / (high - low), 0.0, 1.0)
+    t = t * t * (3.0 - 2.0 * t)  # smoothstep: no visible step at `low`
+    arr[..., :3] = rgb + (255.0 - rgb) * t
+    return Image.fromarray(np.clip(np.round(arr), 0, 255).astype(np.uint8))
+
+
 def _bernstein(i, t):
     return [(1 - t) ** 3, 3 * t * (1 - t) ** 2, 3 * t**2 * (1 - t), t**3][i]
 
@@ -630,8 +676,11 @@ def _fill_patch_map(
             sx = src_h[:, 0] / src_h[:, 2]
             sy = src_h[:, 1] / src_h[:, 2]
 
+            # Include the last row/column of the design (the old `< img_w - 1`
+            # dropped it). Samples just outside the image are fine: the design
+            # is premultiplied, so they fade to transparent instead of black.
             valid_bounds = (
-                (sx >= 0) & (sx < img_w - 1) & (sy >= 0) & (sy < img_h - 1)
+                (sx > -1) & (sx < img_w) & (sy > -1) & (sy < img_h)
             )
             vx = valid_dst[valid_bounds, 0].astype(int)
             vy = valid_dst[valid_bounds, 1].astype(int)
@@ -653,7 +702,10 @@ def warp_and_place(
     cw, ch = int(round(canvas_size[0])), int(round(canvas_size[1]))
     cw_s, ch_s = cw * supersample, ch * supersample
 
-    img_arr = np.array(design_img.convert("RGBA"))
+    # Work in premultiplied alpha. Resampling straight RGBA mixes the RGB of
+    # transparent-black border pixels into the design edge, which showed up
+    # as a dark 1-3 px outline around the print area.
+    img_arr = _premultiply(np.array(design_img.convert("RGBA")))
     img_h, img_w = img_arr.shape[:2]
 
     lw, lh = local_size
@@ -682,7 +734,7 @@ def warp_and_place(
         safe_w = np.where(valid_w, w, 1.0)
         sx = src_pts[..., 0] / safe_w
         sy = src_pts[..., 1] / safe_w
-        inside = valid_w & (sx >= 0) & (sx < img_w) & (sy >= 0) & (sy < img_h)
+        inside = valid_w & (sx > -1) & (sx < img_w) & (sy > -1) & (sy < img_h)
         map_x[inside] = sx[inside]
         map_y[inside] = sy[inside]
     else:
@@ -739,22 +791,21 @@ def warp_and_place(
 
     map_x32 = map_x.astype(np.float32)
     map_y32 = map_y.astype(np.float32)
+    # INTER_CUBIC instead of LANCZOS4: less ringing at hard edges.
     warped_hi = cv2.remap(
         img_arr,
         map_x32,
         map_y32,
-        interpolation=cv2.INTER_LANCZOS4,
+        interpolation=cv2.INTER_CUBIC,
         borderMode=cv2.BORDER_CONSTANT,
         borderValue=(0, 0, 0, 0),
     )
+    # Supersampling + INTER_AREA already anti-aliases the edge. The old
+    # GaussianBlur on alpha alone is gone: it widened the semi-transparent
+    # band and exposed darkened RGB there.
     warped = cv2.resize(warped_hi, (cw, ch), interpolation=cv2.INTER_AREA)
 
-    if warped.shape[2] == 4:
-        r, g, b, a = cv2.split(warped)
-        a = cv2.GaussianBlur(a, (3, 3), 0)
-        warped = cv2.merge([r, g, b, a])
-
-    return Image.fromarray(warped)
+    return Image.fromarray(_unpremultiply(warped))
 
 
 # ==============================================================================
@@ -778,8 +829,15 @@ class MockupEngine:
         offset_y=None,
         supersample=2,
         subdiv=16,
+        white_point=(235.0, 250.0),
     ):
+        """
+        white_point: (low, high) ramp used by normalize_white_point() on
+        smart-object layers whose blend mode makes white transparent
+        (Multiply / Linear Burn). Pass None to disable.
+        """
         self.psd = PSDImage.open(psd_path)
+        self.white_point = white_point
         self.mesh_json = mesh_json
         self.fit_mode = fit_mode
         self.use_mask = use_mask
@@ -854,6 +912,15 @@ class MockupEngine:
                     offset_x=self.offset_x,
                     offset_y=self.offset_y,
                 )
+
+                if (
+                    self.white_point
+                    and normalize_blend_mode(blend_mode)
+                    in WHITE_TRANSPARENT_BLEND_MODES
+                ):
+                    local_fitted = normalize_white_point(
+                        local_fitted, *self.white_point
+                    )
 
                 layer_rendered = warp_and_place(
                     local_fitted,

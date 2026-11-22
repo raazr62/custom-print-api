@@ -50,3 +50,13 @@ class TopSellingProductSerializer(serializers.ModelSerializer):
 
     def get_thumbnail(self, obj):
         return get_absolute_media_url(obj.thumbnail, self.context.get('request'))
+
+
+# Wishlist: validates the product a user wants to add
+class WishlistAddSerializer(serializers.Serializer):
+    product_id = serializers.IntegerField()
+
+    def validate_product_id(self, value):
+        if not Product.objects.filter(id=value).exists():
+            raise serializers.ValidationError("Product not found.")
+        return value

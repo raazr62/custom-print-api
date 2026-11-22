@@ -9,7 +9,7 @@ from django.utils.html import format_html
 from django.utils.safestring import mark_safe
 from apps.psd_management.models import Product
 from unfold.admin import ModelAdmin, TabularInline
-from .models import ProductCategory, ProductImage
+from .models import ProductCategory, ProductImage, Wishlist
 from apps.utils.helpers import admin_image_preview
 
 
@@ -352,3 +352,11 @@ class ProductCategoryAdmin(ModelAdmin):
 
 
 
+
+
+@admin.register(Wishlist)
+class WishlistAdmin(ModelAdmin):
+    list_display = ('id', 'user', 'product', 'created_at')
+    list_filter = ('created_at',)
+    search_fields = ('user__email', 'product__name')
+    raw_id_fields = ('user', 'product')
