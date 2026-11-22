@@ -14,7 +14,7 @@ def send_normal_mail(data):
     email = EmailMessage(
         subject=data['subject'],
         body=data['body'],
-        from_email=settings.EMAIL_HOST_USER,
+        from_email=settings.DEFAULT_FROM_EMAIL,
         to=data['to']
     )
     email.send()
