@@ -191,7 +191,7 @@ class SignUpSerializer(serializers.ModelSerializer):
             subject='Verification OTP',
             body=f'Your OTP is {otp_code}. Expire in 3 minutes.',
             to_emails=[user.email],
-            from_email=settings.EMAIL_HOST_USER,
+            from_email=settings.DEFAULT_FROM_EMAIL,
             html_body=html_content
         )
 
@@ -352,7 +352,7 @@ class SendOTPSerializer(serializers.Serializer):
                 subject='Verification OTP',
                 body=f'Your OTP is {otp_code}. Expire in 3 minutes.',
                 to_emails=[user.email,],
-                from_email=settings.EMAIL_HOST_USER,
+                from_email=settings.DEFAULT_FROM_EMAIL,
                 html_body=html_content
                 )
         except:
@@ -443,7 +443,7 @@ class ResendOTPSerializer(serializers.Serializer):
                 subject='Verification OTP',
                 body=f'Your OTP is {otp_code}. Expire in 3 minutes.',
                 to_emails=[user.email,],
-                from_email=settings.EMAIL_HOST_USER,
+                from_email=settings.DEFAULT_FROM_EMAIL,
                 html_body=html_content
                 )
         except:
