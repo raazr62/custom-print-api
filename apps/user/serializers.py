@@ -1,3 +1,4 @@
+import re
 
 from apps.system_setting.models import AboutSystem, SystemColor
 from .models import User, UserProfile, OTP
@@ -562,16 +563,31 @@ class UserSerializer(serializers.ModelSerializer):
 # UserProfile
 class UserProfileSerializer(serializers.ModelSerializer):
     full_name = serializers.CharField(required=False, allow_blank=True)
+    phone = serializers.CharField(required=False, allow_blank=True, allow_null=True, max_length=20)
 
     class Meta:
         model = UserProfile
         fields = [
             "id",
             "full_name",
+            "phone",
             "linkedin",
             "github",
             "twitter",
         ]
+
+    def validate_phone(self, value):
+        """Accept '+8801712 345-678' style input; store '+8801712345678'. Blank/null removes the number."""
+        if value is None:
+            return None
+        cleaned = re.sub(r"[\s\-().]", "", value)
+        if not cleaned:
+            return None
+        if not re.fullmatch(r"\+?\d{7,15}", cleaned):
+            raise serializers.ValidationError(
+                "Enter a valid phone number (7-15 digits, optionally starting with +)."
+            )
+        return cleaned
 
     def to_representation(self, instance):
         # Compute full name and preserve the order specified in Meta.fields
@@ -625,6 +641,7 @@ class UserProfileGetSerializer(serializers.ModelSerializer):
             "name",
             "email",
             "joining_date",
+            "phone",
             "linkedin",
             "github",
             "twitter",
