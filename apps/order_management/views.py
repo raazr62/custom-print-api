@@ -2,15 +2,17 @@ from django.db.models import Sum
 from django.db.models.functions import Coalesce
 from rest_framework.views import APIView
 from rest_framework.permissions import AllowAny, IsAuthenticated
+from rest_framework.throttling import AnonRateThrottle
 from apps.utils.helpers import success, error
 from apps.psd_management.models import Product
-from .models import Cart, CartItem, Order, OrderItem
+from .models import Cart, CartItem, Order, OrderItem, get_order_by_reference
 from .serializers import (
     CartSerializer,
     AddToCartSerializer,
     CartItemSerializer,
     OrderSerializer,
-    CheckoutSerializer
+    CheckoutSerializer,
+    TrackOrderSerializer,
 )
 
 
@@ -118,14 +120,18 @@ class CheckoutView(APIView):
         )
 
 
+def orders_with_details():
+    return Order.objects.prefetch_related('items__product', 'status_history')
+
+
 class OrderListView(APIView):
     permission_classes = [IsAuthenticated]
 
     def get(self, request):
-        if request.user and request.user.is_authenticated:
-            orders = Order.objects.filter(user=request.user)
-        else:
-            orders = Order.objects.all()
+        orders = orders_with_details().filter(user=request.user)
+        status_filter = request.query_params.get('status')
+        if status_filter:
+            orders = orders.filter(status__in=[s.strip() for s in status_filter.split(',') if s.strip()])
 
         serializer = OrderSerializer(orders, many=True, context={'request': request})
         return success(data=serializer.data, message="Orders retrieved successfully.", status_code=200)
@@ -135,13 +141,35 @@ class OrderDetailView(APIView):
     permission_classes = [IsAuthenticated]
 
     def get(self, request, order_id):
+        # Only the customer's own orders. Anyone else gets the same 404 as a missing order.
         try:
-            if str(order_id).startswith("ORD-"):
-                order = Order.objects.get(order_number=order_id)
-            else:
-                order = Order.objects.get(id=order_id)
+            order = get_order_by_reference(order_id, orders_with_details().filter(user=request.user))
         except Order.DoesNotExist:
             return error(message="Order not found.", errors=None, status_code=404)
 
         serializer = OrderSerializer(order, context={'request': request})
         return success(data=serializer.data, message="Order details retrieved successfully.", status_code=200)
+
+
+class TrackOrderThrottle(AnonRateThrottle):
+    """Per-IP limit so order numbers can't be guessed by brute force."""
+    scope = 'track_order'
+    rate = '20/min'
+
+
+class TrackOrderView(APIView):
+    """Public: anyone with the order number sees its current status and timeline (no personal data)."""
+    permission_classes = [AllowAny]
+    authentication_classes = []  # a stale/expired token must not turn this public lookup into a 401
+    throttle_classes = [TrackOrderThrottle]
+
+    def get(self, request, order_number):
+        try:
+            order = get_order_by_reference(order_number, Order.objects.prefetch_related('items__product', 'status_history'))
+        except Order.DoesNotExist:
+            return error(
+                message="No order found with this order number. Please check it and try again.",
+                errors=None,
+                status_code=404,
+            )
+        return success(data=TrackOrderSerializer(order).data, message="Order status retrieved successfully.", status_code=200)

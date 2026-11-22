@@ -60,10 +60,9 @@ class Transaction(models.Model):
             self.gateway_response = response_data
         self.save()
 
-        # Update order status if order exists
-        if self.order:
-            self.order.status = 'processing'
-            self.order.save()
+        # A paid order moves on to processing (only from "awaiting payment", never backwards).
+        if self.order and self.order.status == Order.Status.PENDING_PAYMENT:
+            self.order.set_status(Order.Status.PROCESSING, note=f"Paid via {self.get_payment_gateway_display()}")
 
     def mark_failed(self, response_data=None):
         self.status = 'failed'

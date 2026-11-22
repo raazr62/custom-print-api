@@ -12,7 +12,7 @@ class PaymentManagementAPITestCase(APITestCase):
         self.product = Product.objects.create(name="Custom Shirt", price=30.00)
         self.order = Order.objects.create(
             total_price=60.00,
-            status='pending',
+            status='pending_payment',
             shipping_address="123 Main St, New York"
         )
         self.order_item = OrderItem.objects.create(

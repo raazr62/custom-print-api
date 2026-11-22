@@ -1,5 +1,5 @@
 from rest_framework import serializers
-from apps.order_management.models import Order
+from apps.order_management.models import Order, get_order_by_reference
 from .models import Transaction
 
 
@@ -39,20 +39,14 @@ class InitiatePaymentSerializer(serializers.Serializer):
 
     def validate_order_id(self, value):
         try:
-            if str(value).startswith("ORD-"):
-                order = Order.objects.get(order_number=value)
-            else:
-                order = Order.objects.get(id=value)
+            get_order_by_reference(value)
         except Order.DoesNotExist:
             raise serializers.ValidationError("Order with this ID or Order Number does not exist.")
         return value
 
     def create_transaction(self, user=None):
         order_val = self.validated_data['order_id']
-        if str(order_val).startswith("ORD-"):
-            order = Order.objects.get(order_number=order_val)
-        else:
-            order = Order.objects.get(id=order_val)
+        order = get_order_by_reference(order_val)
 
         gateway = self.validated_data['payment_gateway']
         currency = self.validated_data.get('currency', 'USD')
