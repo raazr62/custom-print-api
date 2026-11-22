@@ -3,6 +3,7 @@ from django.test import SimpleTestCase
 from PIL import Image
 
 from apps.psd_management.services.mockup_engine import (
+    ink_coverage_alpha,
     lift_paper_white,
     normalize_white_point,
 )
@@ -60,3 +61,20 @@ class LiftPaperWhiteTests(SimpleTestCase):
             with self.subTest(name):
                 result = np.array(lift_paper_white(Image.fromarray(arr)))
                 self.assertTrue(np.array_equal(result, arr))
+
+
+class InkCoverageAlphaTests(SimpleTestCase):
+    """Layers clipped to a Multiply design (texture / shadow) follow ink, not the design's rectangle."""
+
+    def clip_value(self, rgba):
+        return np.array(ink_coverage_alpha(Image.fromarray(np.full((4, 4, 4), rgba, np.uint8))))[0, 0]
+
+    def test_white_background_gets_no_texture(self):
+        self.assertEqual(self.clip_value((255, 255, 255, 255)), 0)
+
+    def test_dark_and_saturated_ink_keep_texture(self):
+        self.assertEqual(self.clip_value((0, 0, 0, 255)), 255)
+        self.assertGreater(self.clip_value((225, 20, 25, 255)), 230)
+
+    def test_transparent_pixels_stay_unclipped(self):
+        self.assertEqual(self.clip_value((0, 0, 0, 0)), 0)
