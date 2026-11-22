@@ -575,6 +575,46 @@ def normalize_white_point(
     return Image.fromarray(np.clip(np.round(arr), 0, 255).astype(np.uint8))
 
 
+def lift_paper_white(
+    design_img: Image.Image,
+    min_level: float = 215.0,
+    max_spread: float = 14.0,
+    min_share: float = 0.15,
+) -> Image.Image:
+    """
+    Make a design's "paper" background pure white (a Levels white-point pick).
+
+    Photos and scans of artwork usually sit on an off-white background
+    (~225-245, often slightly tinted) that normalize_white_point()'s fixed ramp
+    only partly lifts, so Multiply leaves a faint grey box on the product.
+    This finds the dominant light, near-neutral colour among the opaque pixels
+    and rescales each channel so that colour maps to 255; the rest of the
+    design is brightened by the same small factor (at most 255/min_level).
+
+    Skipped when no such background exists: transparent PNGs, colourful or dark
+    designs, or when light-neutral pixels are under `min_share` of the opaque area.
+    """
+    arr = np.array(design_img.convert("RGBA")).astype(np.float32)
+    rgb, alpha = arr[..., :3], arr[..., 3]
+
+    opaque = alpha > 250
+    if opaque.sum() < 100:
+        return design_img
+
+    px = rgb[opaque]
+    lo, hi = px.min(axis=1), px.max(axis=1)
+    paper_like = (lo >= min_level) & (hi - lo <= max_spread)
+    if paper_like.mean() < min_share:
+        return design_img
+
+    paper = np.median(px[paper_like], axis=0)
+    if paper.min() >= 254.0:
+        return design_img  # already white
+
+    arr[..., :3] = rgb * (255.0 / np.maximum(paper, 1.0))
+    return Image.fromarray(np.clip(np.round(arr), 0, 255).astype(np.uint8))
+
+
 def _bernstein(i, t):
     return [(1 - t) ** 3, 3 * t * (1 - t) ** 2, 3 * t**2 * (1 - t), t**3][i]
 
@@ -830,14 +870,18 @@ class MockupEngine:
         supersample=2,
         subdiv=16,
         white_point=(235.0, 250.0),
+        lift_paper=True,
     ):
         """
         white_point: (low, high) ramp used by normalize_white_point() on
         smart-object layers whose blend mode makes white transparent
         (Multiply / Linear Burn). Pass None to disable.
+        lift_paper: before that ramp, map the design's off-white background
+        to pure white via lift_paper_white() so no faint box remains.
         """
         self.psd = PSDImage.open(psd_path)
         self.white_point = white_point
+        self.lift_paper = lift_paper
         self.mesh_json = mesh_json
         self.fit_mode = fit_mode
         self.use_mask = use_mask
@@ -913,14 +957,13 @@ class MockupEngine:
                     offset_y=self.offset_y,
                 )
 
-                if (
-                    self.white_point
-                    and normalize_blend_mode(blend_mode)
-                    in WHITE_TRANSPARENT_BLEND_MODES
-                ):
-                    local_fitted = normalize_white_point(
-                        local_fitted, *self.white_point
-                    )
+                if normalize_blend_mode(blend_mode) in WHITE_TRANSPARENT_BLEND_MODES:
+                    if self.lift_paper:
+                        local_fitted = lift_paper_white(local_fitted)
+                    if self.white_point:
+                        local_fitted = normalize_white_point(
+                            local_fitted, *self.white_point
+                        )
 
                 layer_rendered = warp_and_place(
                     local_fitted,
