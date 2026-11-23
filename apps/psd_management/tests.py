@@ -1,11 +1,23 @@
+import os
+import shutil
+import tempfile
+from io import BytesIO
+from unittest.mock import patch
+
 import numpy as np
-from django.test import SimpleTestCase
+from django.core.files.base import ContentFile
+from django.core.files.uploadedfile import SimpleUploadedFile
+from django.test import SimpleTestCase, TestCase, override_settings
 from PIL import Image
 
+from apps.psd_management.models import Product, ProductPSD
 from apps.psd_management.services.mockup_engine import (
+    _placement_bounds,
+    blend_patch,
     ink_coverage_alpha,
     lift_paper_white,
     normalize_white_point,
+    warp_and_place,
 )
 
 # A cream canvas-bag colour; Multiply = design * bag / 255.
@@ -78,3 +90,160 @@ class InkCoverageAlphaTests(SimpleTestCase):
 
     def test_transparent_pixels_stay_unclipped(self):
         self.assertEqual(self.clip_value((0, 0, 0, 0)), 0)
+
+
+class PatchRenderingTests(SimpleTestCase):
+    """Layers are rendered as patches covering only the area they touch."""
+
+    def test_blend_changes_only_the_patch_area(self):
+        canvas = np.full((200, 200, 4), [200, 100, 50, 255], np.uint8)
+        layer = Image.new("RGBA", (100, 100), (0, 0, 0, 0))
+        layer.paste((128, 128, 128, 255), (10, 10, 90, 90))
+        blend_patch(canvas, layer, (50, 60), "BlendMode.MULTIPLY", 1.0)
+
+        self.assertEqual(
+            canvas[110, 100].tolist(), [200 * 128 // 255, 100 * 128 // 255, 50 * 128 // 255, 255]
+        )
+        for row, col in ((0, 0), (65, 55), (199, 199)):
+            self.assertEqual(canvas[row, col].tolist(), [200, 100, 50, 255])
+
+    def test_blend_ignores_a_transparent_patch(self):
+        canvas = np.full((20, 20, 4), 77, np.uint8)
+        blend_patch(canvas, Image.new("RGBA", (20, 20), (9, 9, 9, 0)), (0, 0), "normal")
+        self.assertTrue((canvas == 77).all())
+
+    def test_warp_returns_a_crop_at_the_right_place(self):
+        design = Image.new("RGBA", (40, 40), (255, 0, 0, 255))
+        quad = np.float32([[300, 200], [340, 200], [340, 240], [300, 240]])
+        warped, origin = warp_and_place(design, None, quad, (40, 40), (1000, 800))
+
+        self.assertLess(max(warped.size), 60)
+        canvas = np.zeros((800, 1000, 4), np.uint8)
+        blend_patch(canvas, warped, origin, "normal")
+        self.assertEqual(canvas[220, 320].tolist(), [255, 0, 0, 255])
+        self.assertEqual(canvas[220, 290, 3], 0)
+        self.assertEqual(canvas[220, 350, 3], 0)
+
+    def test_warp_partly_and_fully_outside_the_canvas(self):
+        design = Image.new("RGBA", (40, 40), (255, 0, 0, 255))
+        quad = np.float32([[-20, -20], [20, -20], [20, 20], [-20, 20]])
+        warped, origin = warp_and_place(design, None, quad, (40, 40), (100, 100))
+        self.assertEqual(origin, (0, 0))
+        self.assertEqual(np.array(warped)[5, 5, 3], 255)
+
+        warped, _ = warp_and_place(design, None, quad - 500, (40, 40), (100, 100))
+        self.assertIsNone(warped)
+
+    def test_degenerate_perspective_uses_the_whole_canvas(self):
+        M = np.float64([[1, 0, 0], [0, 1, 0], [0.05, 0, -1]])  # w changes sign inside the design
+        self.assertEqual(_placement_bounds(None, M, (40, 40), (100, 90)), (0, 0, 100, 90))
+
+
+class FakeEngine:
+    """Stands in for MockupEngine; counts renders."""
+
+    renders = 0
+
+    def __init__(self, user_image, **kwargs):
+        self.user_image = user_image
+
+    def generate(self):
+        FakeEngine.renders += 1
+        return self.user_image.convert("RGB")
+
+
+def png(color):
+    buffer = BytesIO()
+    Image.new("RGBA", (8, 8), color).save(buffer, "PNG")
+    return buffer.getvalue()
+
+
+def upload(color):
+    return SimpleUploadedFile("design.png", png(color), "image/png")
+
+
+class MockupReuseTests(TestCase):
+    def setUp(self):
+        self.media = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.media, ignore_errors=True)
+        override = override_settings(MEDIA_ROOT=self.media)
+        override.enable()
+        self.addCleanup(override.disable)
+        engine = patch("apps.psd_management.services.mockup_cache.MockupEngine", FakeEngine)
+        engine.start()
+        self.addCleanup(engine.stop)
+        FakeEngine.renders = 0
+
+        self.product = Product.objects.create(name="Bag", price=10)
+        self.psds = [
+            ProductPSD.objects.create(
+                product=self.product,
+                psd_name=side,
+                order=i,
+                psd_file=ContentFile(f"psd {i}".encode(), name=f"p{i}.psd"),
+            )
+            for i, side in enumerate(("front", "front", "back"))
+        ]
+        self.generate_url = f"/api/products/generate-mockup/{self.psds[0].id}/"
+
+    def preview(self, **colors):
+        response = self.client.post(
+            f"/api/products/preview-psd/{self.product.id}/",
+            {f"{side}_image": upload(color) for side, color in colors.items()},
+        )
+        self.assertEqual(response.status_code, 200, response.content)
+        return [m["image"] for m in response.json()["data"]["mockups"]]
+
+    def generate(self, color, **options):
+        response = self.client.post(self.generate_url, {"image": upload(color), **options})
+        self.assertEqual(response.status_code, 200, response.content)
+        return response.json()["data"]["image"]
+
+    def file(self, url):
+        return os.path.join(self.media, url.split("/media/")[1])
+
+    def test_repeated_preview_is_not_rendered_again(self):
+        first = self.preview(front="red", back="blue")
+        self.assertEqual(FakeEngine.renders, 3)
+        self.assertEqual(self.preview(front="red", back="blue"), first)
+        self.assertEqual(FakeEngine.renders, 3)
+
+    def test_only_the_changed_side_is_rendered_again(self):
+        first = self.preview(front="red", back="blue")
+        second = self.preview(front="red", back="green")
+        self.assertEqual(FakeEngine.renders, 4)
+        self.assertEqual(first[:2], second[:2])
+        self.assertNotEqual(first[2], second[2])
+
+    def test_preview_reuses_the_editor_render(self):
+        url = self.generate("red")
+        self.assertIn(url, self.preview(front="red"))
+        self.assertEqual(FakeEngine.renders, 2)
+
+    def test_two_customers_never_overwrite_each_other(self):
+        red, blue = self.generate("red"), self.generate("blue")
+        self.assertNotEqual(red, blue)
+        for url, pixel in ((red, (255, 0, 0)), (blue, (0, 0, 255))):
+            with Image.open(self.file(url)) as image:
+                self.assertEqual(image.getpixel((0, 0)), pixel)
+
+    def test_replaced_psd_is_rendered_again(self):
+        first = self.generate("red")
+        self.psds[0].psd_file.save("new.psd", ContentFile(b"another psd"))
+        self.assertNotEqual(self.generate("red"), first)
+
+    def test_changed_engine_is_rendered_again(self):
+        first = self.generate("red")
+        with patch("apps.psd_management.services.mockup_cache.ENGINE_VERSION", "next"):
+            self.assertNotEqual(self.generate("red"), first)
+
+    def test_placement_options_are_part_of_the_key(self):
+        options = ({}, {"scale": "1.5"}, {"offset_x": "10"}, {"fit_mode": "fit"}, {"use_mask": "false"})
+        self.assertEqual(len({self.generate("red", **o) for o in options}), len(options))
+
+    def test_failed_render_is_not_kept(self):
+        with patch.object(FakeEngine, "generate", side_effect=RuntimeError("boom")):
+            response = self.client.post(self.generate_url, {"image": upload("red")})
+        self.assertEqual(response.status_code, 500)
+        self.assertTrue(os.path.exists(self.file(self.generate("red"))))
+        self.assertEqual(len(os.listdir(os.path.join(self.media, "generated"))), 1)

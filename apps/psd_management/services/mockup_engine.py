@@ -86,40 +86,49 @@ def normalize_blend_mode(mode_str):
     )
 
 
-def apply_psd_blend_mode(
-    background: Image.Image,
-    foreground: Image.Image,
+# Rows computed at a time: small enough for the temporaries to stay in CPU cache.
+_STRIP_ROWS = 64
+
+
+def blend_patch(
+    canvas: np.ndarray,
+    patch: Image.Image,
+    origin: tuple,
     mode_str: str,
     opacity: float = 1.0,
-) -> Image.Image:
-    bg = np.array(background.convert("RGBA")).astype(np.uint8)
-    fg = np.array(foreground.convert("RGBA")).astype(np.uint8)
+) -> None:
+    """
+    Blend an RGBA `patch` onto the uint8 RGBA `canvas` in place, with its
+    top-left corner at `origin`. The patch must lie inside the canvas.
 
-    norm_mode = normalize_blend_mode(mode_str)
-    blend_fn = BLEND_FUNCS.get(norm_mode, _normal)
+    Only the patch's non-transparent area is computed: a fully transparent
+    pixel never changes the canvas.
+    """
+    bbox = patch.getchannel("A").getbbox()
+    if bbox is None:
+        return
+    fg_all = np.asarray(patch.crop(bbox))
+    x0, y0 = origin[0] + bbox[0], origin[1] + bbox[1]
+    bg_all = canvas[y0 : y0 + fg_all.shape[0], x0 : x0 + fg_all.shape[1]]
 
-    blended_rgb = (
-        blend_fn(bg[..., :3], fg[..., :3])
-        if blend_fn is not _normal
-        else fg[..., :3]
-    )
+    blend_fn = BLEND_FUNCS.get(normalize_blend_mode(mode_str), _normal)
 
-    fg_alpha = (fg[..., 3:4].astype(np.float32) / 255.0) * float(opacity)
-    bg_alpha = bg[..., 3:4].astype(np.float32) / 255.0
+    for top in range(0, fg_all.shape[0], _STRIP_ROWS):
+        fg = fg_all[top : top + _STRIP_ROWS]
+        bg = bg_all[top : top + _STRIP_ROWS]
 
-    out_rgb = (
-        bg[..., :3].astype(np.float32) * (1.0 - fg_alpha)
-        + blended_rgb.astype(np.float32) * fg_alpha
-    )
-    out_alpha = (fg_alpha + bg_alpha * (1.0 - fg_alpha)) * 255.0
+        blended_rgb = blend_fn(bg[..., :3], fg[..., :3])
+        fg_alpha = (fg[..., 3:4].astype(np.float32) / 255.0) * float(opacity)
+        bg_alpha = bg[..., 3:4].astype(np.float32) / 255.0
 
-    out = np.dstack(
-        [
-            np.clip(out_rgb, 0, 255).astype(np.uint8),
-            np.clip(out_alpha, 0, 255).astype(np.uint8),
-        ]
-    )
-    return Image.fromarray(out)
+        out_rgb = (
+            bg[..., :3].astype(np.float32) * (1.0 - fg_alpha)
+            + blended_rgb.astype(np.float32) * fg_alpha
+        )
+        out_alpha = (fg_alpha + bg_alpha * (1.0 - fg_alpha)) * 255.0
+
+        bg[..., :3] = np.clip(out_rgb, 0, 255).astype(np.uint8)
+        bg[..., 3:4] = np.clip(out_alpha, 0, 255).astype(np.uint8)
 
 
 # ==============================================================================
@@ -547,6 +556,13 @@ def _unpremultiply(rgba: np.ndarray) -> np.ndarray:
     return np.clip(np.round(out), 0, 255).astype(np.uint8)
 
 
+def _unpremultiply_image(rgba: np.ndarray) -> Image.Image:
+    out = np.empty(rgba.shape, dtype=np.uint8)
+    for top in range(0, rgba.shape[0], _STRIP_ROWS):
+        out[top : top + _STRIP_ROWS] = _unpremultiply(rgba[top : top + _STRIP_ROWS])
+    return Image.fromarray(out)
+
+
 # Blend modes in which pure white leaves the base unchanged ("prints no ink").
 WHITE_TRANSPARENT_BLEND_MODES = {"multiply", "linear burn", "linearburn"}
 
@@ -566,13 +582,22 @@ def normalize_white_point(
     """
     if high <= low:
         return design_img
-    arr = np.array(design_img.convert("RGBA")).astype(np.float32)
-    rgb = arr[..., :3]
-    darkest = rgb.min(axis=-1, keepdims=True)
-    t = np.clip((darkest - low) / (high - low), 0.0, 1.0)
-    t = t * t * (3.0 - 2.0 * t)  # smoothstep: no visible step at `low`
-    arr[..., :3] = rgb + (255.0 - rgb) * t
-    return Image.fromarray(np.clip(np.round(arr), 0, 255).astype(np.uint8))
+    arr = np.array(design_img.convert("RGBA"))
+    darkest = cv2.min(cv2.min(arr[..., 0], arr[..., 1]), arr[..., 2])
+    # Pure paper, usually most of the image: white in one go.
+    paper = cv2.inRange(darkest, int(np.ceil(high)), 255)
+    arr = cv2.bitwise_or(
+        arr, cv2.merge([paper, paper, paper, np.zeros_like(paper)])
+    )
+    # The ramp. Darker pixels are unchanged.
+    selected = (darkest > low) & (darkest < high)
+    t = np.clip((darkest[selected].astype(np.float32) - low) / (high - low), 0.0, 1.0)
+    t = (t * t * (3.0 - 2.0 * t))[:, None]  # smoothstep: no visible step at `low`
+    px = arr[selected]
+    rgb = px[:, :3].astype(np.float32)
+    px[:, :3] = np.clip(np.round(rgb + (255.0 - rgb) * t), 0, 255).astype(np.uint8)
+    arr[selected] = px
+    return Image.fromarray(arr)
 
 
 def ink_coverage_alpha(layer_rendered: Image.Image) -> Image.Image:
@@ -610,14 +635,15 @@ def lift_paper_white(
     Skipped when no such background exists: transparent PNGs, colourful or dark
     designs, or when light-neutral pixels are under `min_share` of the opaque area.
     """
-    arr = np.array(design_img.convert("RGBA")).astype(np.float32)
-    rgb, alpha = arr[..., :3], arr[..., 3]
+    arr = np.array(design_img.convert("RGBA"))
 
-    opaque = alpha > 250
-    if opaque.sum() < 100:
+    # The paper colour is a statistic, so a subsample of large designs is enough.
+    step = max(1, max(arr.shape[:2]) // 512)
+    sample = arr[::step, ::step].reshape(-1, 4)
+    px = sample[sample[:, 3] > 250][:, :3].astype(np.float32)
+    if len(px) < max(25, 100 // step**2):
         return design_img
 
-    px = rgb[opaque]
     lo, hi = px.min(axis=1), px.max(axis=1)
     paper_like = (lo >= min_level) & (hi - lo <= max_spread)
     if paper_like.mean() < min_share:
@@ -627,8 +653,12 @@ def lift_paper_white(
     if paper.min() >= 254.0:
         return design_img  # already white
 
-    arr[..., :3] = rgb * (255.0 / np.maximum(paper, 1.0))
-    return Image.fromarray(np.clip(np.round(arr), 0, 255).astype(np.uint8))
+    levels = np.arange(256, dtype=np.float32)
+    lut = np.stack(
+        [np.clip(np.round(levels * (255.0 / c)), 0, 255) for c in paper] + [levels],
+        axis=-1,
+    ).astype(np.uint8)
+    return Image.fromarray(cv2.LUT(arr, lut.reshape(1, 256, 4)))
 
 
 def _bernstein(i, t):
@@ -713,36 +743,55 @@ def _fill_patch_map(
             if not np.any(local_mask):
                 continue
 
-            grid_x, grid_y = np.meshgrid(
-                np.arange(min_x, max_x + 1, dtype=np.float32),
-                np.arange(min_y, max_y + 1, dtype=np.float32),
-            )
-            inside_mask = local_mask.reshape(-1) > 0
-            pts_dst = np.stack([grid_x, grid_y], axis=-1).reshape(-1, 2)
-
-            valid_dst = pts_dst[inside_mask]
-            ones = np.ones((valid_dst.shape[0], 1), dtype=np.float32)
-            valid_h = np.hstack([valid_dst, ones])
-
-            src_h = valid_h @ H.T
-            valid_w = np.abs(src_h[:, 2]) > 1e-9
-            src_h = src_h[valid_w]
-            valid_dst = valid_dst[valid_w]
-
-            sx = src_h[:, 0] / src_h[:, 2]
-            sy = src_h[:, 1] / src_h[:, 2]
+            xs = np.arange(min_x, max_x + 1, dtype=np.float64)[None, :]
+            ys = np.arange(min_y, max_y + 1, dtype=np.float64)[:, None]
+            w = H[2, 0] * xs + (H[2, 1] * ys + H[2, 2])
+            valid_w = np.abs(w) > 1e-9
+            safe_w = np.where(valid_w, w, 1.0)
+            sx = (H[0, 0] * xs + (H[0, 1] * ys + H[0, 2])) / safe_w
+            sy = (H[1, 0] * xs + (H[1, 1] * ys + H[1, 2])) / safe_w
 
             # Include the last row/column of the design (the old `< img_w - 1`
             # dropped it). Samples just outside the image are fine: the design
             # is premultiplied, so they fade to transparent instead of black.
-            valid_bounds = (
-                (sx > -1) & (sx < img_w) & (sy > -1) & (sy < img_h)
+            inside = (
+                (local_mask > 0)
+                & valid_w
+                & (sx > -1)
+                & (sx < img_w)
+                & (sy > -1)
+                & (sy < img_h)
             )
-            vx = valid_dst[valid_bounds, 0].astype(int)
-            vy = valid_dst[valid_bounds, 1].astype(int)
+            cell = (slice(min_y, max_y + 1), slice(min_x, max_x + 1))
+            np.copyto(map_x[cell], sx, where=inside, casting="same_kind")
+            np.copyto(map_y[cell], sy, where=inside, casting="same_kind")
 
-            map_x[vy, vx] = sx[valid_bounds]
-            map_y[vy, vx] = sy[valid_bounds]
+
+def _placement_bounds(mesh, M, design_size, canvas_size, pad=4):
+    """
+    Canvas rectangle (x0, y0, x1, y1) that can receive design pixels, or None
+    when the design falls entirely outside the canvas.
+    """
+    cw, ch = canvas_size
+    if mesh is None or mesh.get("dst_x") is None or mesh.get("dst_y") is None:
+        # Sampling reaches one pixel outside the design (see the bounds test below).
+        w, h = design_size
+        src = np.float64([[-1, -1], [w, -1], [w, h], [-1, h]])
+    else:
+        # A Bezier patch always lies inside the hull of its control points.
+        src = np.stack([mesh["dst_x"], mesh["dst_y"]], axis=1).astype(np.float64)
+
+    pts = np.hstack([src, np.ones((len(src), 1))]) @ np.asarray(M, np.float64).T
+    w = pts[:, 2]
+    if not (np.isfinite(pts).all() and (np.all(w > 1e-6) or np.all(w < -1e-6))):
+        return 0, 0, cw, ch  # degenerate perspective: no safe bound
+    xy = pts[:, :2] / w[:, None]
+
+    x0 = int(np.clip(np.floor(xy[:, 0].min()) - pad, 0, cw))
+    y0 = int(np.clip(np.floor(xy[:, 1].min()) - pad, 0, ch))
+    x1 = int(np.clip(np.ceil(xy[:, 0].max()) + pad, 0, cw))
+    y1 = int(np.clip(np.ceil(xy[:, 1].max()) + pad, 0, ch))
+    return (x0, y0, x1, y1) if x1 > x0 and y1 > y0 else None
 
 
 def warp_and_place(
@@ -753,21 +802,40 @@ def warp_and_place(
     canvas_size: tuple,
     supersample: int = 2,
     subdiv: int = 16,
-) -> Image.Image:
-    """Warps design replacement image onto target PSD canvas using multi-slice Bezier mesh mapping."""
-    cw, ch = int(round(canvas_size[0])), int(round(canvas_size[1]))
+):
+    """
+    Warps the design onto the PSD canvas using multi-slice Bezier mesh mapping.
+
+    Returns (patch, (x, y)): only the part of the canvas the design can touch
+    and where it goes. The patch is None when the design is off-canvas.
+    """
+    full_w, full_h = int(round(canvas_size[0])), int(round(canvas_size[1]))
+    lw, lh = local_size
+    src_rect = np.array([[0, 0], [lw, 0], [lw, lh], [0, lh]], dtype=np.float32)
+    dst_quad = trnf_quad.astype(np.float32)
+
+    bounds = _placement_bounds(
+        mesh,
+        cv2.getPerspectiveTransform(src_rect, dst_quad),
+        design_img.size,
+        (full_w, full_h),
+    )
+    if bounds is None:
+        return None, (0, 0)
+
+    # From here on everything is relative to the crop.
+    off_x, off_y, right, bottom = bounds
+    cw, ch = right - off_x, bottom - off_y
     cw_s, ch_s = cw * supersample, ch * supersample
+    M = cv2.getPerspectiveTransform(
+        src_rect, dst_quad - np.float32([off_x, off_y])
+    )
 
     # Work in premultiplied alpha. Resampling straight RGBA mixes the RGB of
     # transparent-black border pixels into the design edge, which showed up
     # as a dark 1-3 px outline around the print area.
     img_arr = _premultiply(np.array(design_img.convert("RGBA")))
     img_h, img_w = img_arr.shape[:2]
-
-    lw, lh = local_size
-    src_rect = np.array([[0, 0], [lw, 0], [lw, lh], [0, lh]], dtype=np.float32)
-    dst_quad = trnf_quad.astype(np.float32)
-    M = cv2.getPerspectiveTransform(src_rect, dst_quad)
 
     map_x = np.full((ch_s, cw_s), -1.0, dtype=np.float32)
     map_y = np.full((ch_s, cw_s), -1.0, dtype=np.float32)
@@ -778,21 +846,18 @@ def warp_and_place(
         Ms[0, :] *= supersample
         Ms[1, :] *= supersample
         Minv = np.linalg.inv(Ms)
-        xs, ys = np.meshgrid(
-            np.arange(cw_s, dtype=np.float64),
-            np.arange(ch_s, dtype=np.float64),
-        )
-        ones = np.ones_like(xs)
-        pts = np.stack([xs, ys, ones], axis=-1)
-        src_pts = pts @ Minv.T
-        w = src_pts[..., 2]
-        valid_w = np.abs(w) > 1e-9
-        safe_w = np.where(valid_w, w, 1.0)
-        sx = src_pts[..., 0] / safe_w
-        sy = src_pts[..., 1] / safe_w
-        inside = valid_w & (sx > -1) & (sx < img_w) & (sy > -1) & (sy < img_h)
-        map_x[inside] = sx[inside]
-        map_y[inside] = sy[inside]
+        xs = np.arange(cw_s, dtype=np.float64)[None, :]
+        for top in range(0, ch_s, _STRIP_ROWS):
+            rows = slice(top, min(ch_s, top + _STRIP_ROWS))
+            ys = np.arange(rows.start, rows.stop, dtype=np.float64)[:, None]
+            w = Minv[2, 0] * xs + (Minv[2, 1] * ys + Minv[2, 2])
+            valid_w = np.abs(w) > 1e-9
+            safe_w = np.where(valid_w, w, 1.0)
+            sx = (Minv[0, 0] * xs + (Minv[0, 1] * ys + Minv[0, 2])) / safe_w
+            sy = (Minv[1, 0] * xs + (Minv[1, 1] * ys + Minv[1, 2])) / safe_w
+            inside = valid_w & (sx > -1) & (sx < img_w) & (sy > -1) & (sy < img_h)
+            np.copyto(map_x[rows], sx, where=inside, casting="same_kind")
+            np.copyto(map_y[rows], sy, where=inside, casting="same_kind")
     else:
         rows, cols = mesh["rows"], mesh["cols"]
         qsx = mesh["quilt_slice_x"]
@@ -845,13 +910,11 @@ def warp_and_place(
                     subdiv=subdiv,
                 )
 
-    map_x32 = map_x.astype(np.float32)
-    map_y32 = map_y.astype(np.float32)
     # INTER_CUBIC instead of LANCZOS4: less ringing at hard edges.
     warped_hi = cv2.remap(
         img_arr,
-        map_x32,
-        map_y32,
+        map_x,
+        map_y,
         interpolation=cv2.INTER_CUBIC,
         borderMode=cv2.BORDER_CONSTANT,
         borderValue=(0, 0, 0, 0),
@@ -861,7 +924,7 @@ def warp_and_place(
     # band and exposed darkened RGB there.
     warped = cv2.resize(warped_hi, (cw, ch), interpolation=cv2.INTER_AREA)
 
-    return Image.fromarray(_unpremultiply(warped))
+    return _unpremultiply_image(warped), (off_x, off_y)
 
 
 # ==============================================================================
@@ -918,6 +981,7 @@ class MockupEngine:
         else:
             self.user_pil = Image.open(user_image).convert("RGBA")
 
+        self._prepared_designs = {}
         self.canvas_w = self.psd.width
         self.canvas_h = self.psd.height
 
@@ -933,19 +997,107 @@ class MockupEngine:
                 lookup[item["name"]] = item
         return lookup
 
+    def _prepare_design(self, local_size, white_is_transparent) -> Image.Image:
+        """Fit the design to a smart object; layers of the same size share the result."""
+        key = (tuple(local_size), white_is_transparent)
+        if key not in self._prepared_designs:
+            design = fit_design(
+                self.user_pil,
+                *local_size,
+                mode=self.fit_mode,
+                scale=self.scale,
+                offset_x=self.offset_x,
+                offset_y=self.offset_y,
+            )
+            if white_is_transparent:
+                if self.lift_paper:
+                    design = lift_paper_white(design)
+                if self.white_point:
+                    design = normalize_white_point(design, *self.white_point)
+            self._prepared_designs[key] = design
+        return self._prepared_designs[key]
+
+    def _render_smart_object(self, layer, fallback_layer_json, white_is_transparent):
+        so_data = extract_smart_object_data(
+            self.psd, layer, fallback_layer_json=fallback_layer_json
+        )
+        return warp_and_place(
+            self._prepare_design(so_data["local_size"], white_is_transparent),
+            so_data["mesh"],
+            so_data["trnf_quad"],
+            so_data["local_size"],
+            so_data["canvas_size"],
+            supersample=self.supersample,
+            subdiv=self.subdiv,
+        )
+
+    def _render_pixel_layer(self, layer, opacity):
+        """Returns (patch, origin, effective opacity); patch is None if nothing is drawn."""
+        left, top, right, bottom = layer.bbox or (0, 0, 0, 0)
+        x0, y0 = max(left, 0), max(top, 0)
+        x1, y1 = min(right, self.canvas_w), min(bottom, self.canvas_h)
+        if x1 <= x0 or y1 <= y0:
+            return None, (0, 0), opacity
+
+        pixels, eff_opacity = None, opacity
+        try:
+            pixels = layer.topil()
+        except Exception:
+            pass
+        if pixels is None:
+            # composite() already includes the layer's own opacity.
+            try:
+                pixels, eff_opacity = layer.composite(), 1.0
+            except Exception:
+                pass
+        if pixels is None:
+            return None, (0, 0), opacity
+
+        if pixels.mode != "RGBA":
+            pixels = pixels.convert("RGBA")
+        patch = Image.new("RGBA", (x1 - x0, y1 - y0), (0, 0, 0, 0))
+        patch.paste(pixels, (left - x0, top - y0), pixels)
+        return patch, (x0, y0), eff_opacity
+
+    def _apply_layer_mask(self, layer, patch, origin):
+        mask_arr = extract_layer_mask(layer, (self.canvas_w, self.canvas_h))
+        if mask_arr is None:
+            return patch
+        x, y = origin
+        mask = mask_arr[y : y + patch.height, x : x + patch.width]
+        arr = np.array(patch)
+        arr[..., 3] = (
+            arr[..., 3].astype(np.float32) * (mask.astype(np.float32) / 255.0)
+        ).astype(np.uint8)
+        return Image.fromarray(arr)
+
+    @staticmethod
+    def _clip_to_base(patch, origin, clip_base):
+        base_alpha, base_origin = clip_base
+        if base_alpha is None:
+            return None
+        aligned = Image.new("L", patch.size, 0)
+        aligned.paste(
+            base_alpha, (base_origin[0] - origin[0], base_origin[1] - origin[1])
+        )
+        patch.putalpha(ImageChops.multiply(patch.getchannel("A"), aligned))
+        return patch
+
     def generate(self) -> Image.Image:
         """
         Renders the full PSD layer tree in bottom-to-top z-order with Smart Object
         design replacements, layer raster masks, clipping masks, and Photoshop blend modes.
+
+        Each layer is handled as a patch covering only the area it touches.
         """
-        canvas_w, canvas_h = self.canvas_w, self.canvas_h
-        accumulated_canvas = Image.new("RGBA", (canvas_w, canvas_h), (0, 0, 0, 0))
-
-        flat_layers = get_flat_layer_list(self.psd)
+        canvas = np.zeros((self.canvas_h, self.canvas_w, 4), dtype=np.uint8)
         fallback_lookup = self._build_fallback_json_lookup()
-        last_base_alpha = None
 
-        for layer in flat_layers:
+        # (alpha, origin) of the layer that clipped layers follow. The alpha is
+        # None when that layer drew nothing, so layers clipped to it draw nothing.
+        clip_base = None
+
+        for layer in get_flat_layer_list(self.psd):
             if not getattr(layer, "visible", True):
                 continue
 
@@ -956,133 +1108,38 @@ class MockupEngine:
                 if layer.opacity > 1
                 else float(layer.opacity)
             )
-            eff_opacity = opacity
-
-            is_so = getattr(layer, "kind", None) == "smartobject"
-
-            if is_so and self.user_pil is not None:
-                so_data = extract_smart_object_data(
-                    self.psd,
-                    layer,
-                    fallback_layer_json=fallback_lookup.get(layer.name),
-                )
-                lw, lh = so_data["local_size"]
-                local_fitted = fit_design(
-                    self.user_pil,
-                    lw,
-                    lh,
-                    mode=self.fit_mode,
-                    scale=self.scale,
-                    offset_x=self.offset_x,
-                    offset_y=self.offset_y,
-                )
-
-                if normalize_blend_mode(blend_mode) in WHITE_TRANSPARENT_BLEND_MODES:
-                    if self.lift_paper:
-                        local_fitted = lift_paper_white(local_fitted)
-                    if self.white_point:
-                        local_fitted = normalize_white_point(
-                            local_fitted, *self.white_point
-                        )
-
-                layer_rendered = warp_and_place(
-                    local_fitted,
-                    so_data["mesh"],
-                    so_data["trnf_quad"],
-                    so_data["local_size"],
-                    so_data["canvas_size"],
-                    supersample=self.supersample,
-                    subdiv=self.subdiv,
-                )
-
-                if self.use_mask:
-                    mask_arr = extract_layer_mask(layer, (canvas_w, canvas_h))
-                    if mask_arr is not None:
-                        arr = np.array(layer_rendered)
-                        arr[..., 3] = (
-                            arr[..., 3].astype(np.float32)
-                            * (mask_arr.astype(np.float32) / 255.0)
-                        ).astype(np.uint8)
-                        layer_rendered = Image.fromarray(arr)
-            else:
-                layer_rendered = Image.new(
-                    "RGBA", (canvas_w, canvas_h), (0, 0, 0, 0)
-                )
-                bbox = layer.bbox
-                try:
-                    topil_img = layer.topil()
-                    if (
-                        topil_img is not None
-                        and bbox
-                        and (bbox[2] > bbox[0])
-                        and (bbox[3] > bbox[1])
-                    ):
-                        if topil_img.mode != "RGBA":
-                            topil_img = topil_img.convert("RGBA")
-                        layer_rendered.paste(
-                            topil_img, (bbox[0], bbox[1]), topil_img
-                        )
-                        eff_opacity = opacity
-                    else:
-                        psd_comp = layer.composite()
-                        if (
-                            psd_comp is not None
-                            and bbox
-                            and (bbox[2] > bbox[0])
-                            and (bbox[3] > bbox[1])
-                        ):
-                            if psd_comp.mode != "RGBA":
-                                psd_comp = psd_comp.convert("RGBA")
-                            layer_rendered.paste(
-                                psd_comp, (bbox[0], bbox[1]), psd_comp
-                            )
-                            eff_opacity = 1.0
-                except Exception:
-                    try:
-                        psd_comp = layer.composite()
-                        if (
-                            psd_comp is not None
-                            and bbox
-                            and (bbox[2] > bbox[0])
-                            and (bbox[3] > bbox[1])
-                        ):
-                            if psd_comp.mode != "RGBA":
-                                psd_comp = psd_comp.convert("RGBA")
-                            layer_rendered.paste(
-                                psd_comp, (bbox[0], bbox[1]), psd_comp
-                            )
-                            eff_opacity = 1.0
-                    except Exception:
-                        pass
-
-                # Also apply raster mask on non-SO pixel layers if enabled
-                if self.use_mask:
-                    mask_arr = extract_layer_mask(layer, (canvas_w, canvas_h))
-                    if mask_arr is not None:
-                        arr = np.array(layer_rendered)
-                        arr[..., 3] = (
-                            arr[..., 3].astype(np.float32)
-                            * (mask_arr.astype(np.float32) / 255.0)
-                        ).astype(np.uint8)
-                        layer_rendered = Image.fromarray(arr)
-
-            if is_clipped and last_base_alpha is not None:
-                r, g, b, a = layer_rendered.split()
-                new_a = ImageChops.multiply(a, last_base_alpha)
-                layer_rendered = Image.merge("RGBA", (r, g, b, new_a))
-            elif not is_clipped:
-                if (
-                    self.clip_to_ink
-                    and is_so
-                    and self.user_pil is not None
-                    and normalize_blend_mode(blend_mode) in WHITE_TRANSPARENT_BLEND_MODES
-                ):
-                    last_base_alpha = ink_coverage_alpha(layer_rendered)
-                else:
-                    last_base_alpha = layer_rendered.getchannel("A")
-
-            accumulated_canvas = apply_psd_blend_mode(
-                accumulated_canvas, layer_rendered, blend_mode, eff_opacity
+            is_design = (
+                getattr(layer, "kind", None) == "smartobject"
+                and self.user_pil is not None
+            )
+            white_is_transparent = (
+                is_design
+                and normalize_blend_mode(blend_mode) in WHITE_TRANSPARENT_BLEND_MODES
             )
 
-        return accumulated_canvas.convert("RGB")
+            if is_design:
+                patch, origin = self._render_smart_object(
+                    layer, fallback_lookup.get(layer.name), white_is_transparent
+                )
+            else:
+                patch, origin, opacity = self._render_pixel_layer(layer, opacity)
+
+            if patch is not None and self.use_mask:
+                patch = self._apply_layer_mask(layer, patch, origin)
+
+            if is_clipped and clip_base is not None:
+                if patch is not None:
+                    patch = self._clip_to_base(patch, origin, clip_base)
+            elif not is_clipped:
+                if patch is None:
+                    alpha = None
+                elif self.clip_to_ink and white_is_transparent:
+                    alpha = ink_coverage_alpha(patch)
+                else:
+                    alpha = patch.getchannel("A")
+                clip_base = (alpha, origin)
+
+            if patch is not None:
+                blend_patch(canvas, patch, origin, blend_mode, opacity)
+
+        return Image.fromarray(canvas).convert("RGB")

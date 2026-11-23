@@ -1,13 +1,11 @@
-import os
 from django.conf import settings
-import uuid
 from .models import Product, ProductPSD
 from rest_framework.views import APIView
 from apps.utils.helpers import success, error
 from rest_framework.permissions import IsAuthenticated, AllowAny
 from .utils.extract_psd_shape import extract_shapes
 from .serializers import ProductSerializer
-from .services.mockup_engine import MockupEngine
+from .services.mockup_cache import UploadedDesign, render_mockup
 from apps.product_management.serializers import ProductCategorySerializer
 from apps.product_management.models import ProductCategory
 
@@ -157,9 +155,11 @@ class PreviewPSDView(APIView):
             )
 
         # Map PSD name -> uploaded image
+        front_design = UploadedDesign(front_image) if front_image else None
+        back_design = UploadedDesign(back_image) if back_image else None
         image_mapping = {
-            "front": front_image,
-            "back": back_image,
+            "front": front_design,
+            "back": back_design,
         }
 
         # Optional placement / fitting parameters (matching psd-processing-tinker)
@@ -169,9 +169,6 @@ class PreviewPSDView(APIView):
         default_scale = request.data.get("scale")
         default_offset_x = request.data.get("offset_x")
         default_offset_y = request.data.get("offset_y")
-
-        output_dir = os.path.join(settings.MEDIA_ROOT, "generated")
-        os.makedirs(output_dir, exist_ok=True)
 
         results = []
 
@@ -187,26 +184,24 @@ class PreviewPSDView(APIView):
             side_key = (psd_obj.psd_name or "front").lower()
 
             # Select image based on PSD name (fallback to whichever image was uploaded if single-sided)
-            user_image = image_mapping.get(side_key)
-            if not user_image and len(psds) == 1:
-                user_image = front_image or back_image
+            design = image_mapping.get(side_key)
+            if not design and len(psds) == 1:
+                design = front_design or back_design
 
             # Skip if user didn't upload the required image
-            if not user_image:
+            if not design:
                 continue
-
-            # Reset file pointer in case the same uploaded file is used across multiple PSDs
-            if hasattr(user_image, "seek"):
-                user_image.seek(0)
 
             scale = request.data.get(f"{side_key}_scale", default_scale)
             offset_x = request.data.get(f"{side_key}_offset_x", default_offset_x)
             offset_y = request.data.get(f"{side_key}_offset_y", default_offset_y)
 
-            engine = MockupEngine(
-                psd_path=psd_obj.psd_file.path,
-                mesh_json=psd_obj.mesh_json,
-                user_image=user_image,
+            # Reuses the file if this design was already rendered on this PSD.
+            # Each finished PSD is kept, so a retry after a timeout continues
+            # where the previous attempt stopped.
+            image_path = render_mockup(
+                psd_obj,
+                design,
                 fit_mode=fit_mode,
                 use_mask=use_mask,
                 scale=scale,
@@ -214,14 +209,8 @@ class PreviewPSDView(APIView):
                 offset_y=offset_y,
             )
 
-            final_image = engine.generate()
-
-            filename = f"preview_mockup_{psd_obj.id}_{uuid.uuid4().hex}.png"
-            output_path = os.path.join(output_dir, filename)
-            final_image.save(output_path)
-
             image_url = request.build_absolute_uri(
-                f"{settings.MEDIA_URL}generated/{filename}"
+                f"{settings.MEDIA_URL}{image_path}"
             )
 
             results.append(
@@ -319,10 +308,9 @@ class GenerateMockupView(APIView):
             offset_x = request.data.get("offset_x")
             offset_y = request.data.get("offset_y")
 
-            engine = MockupEngine(
-                psd_path=psd_obj.psd_file.path,
-                mesh_json=psd_obj.mesh_json,
-                user_image=image,
+            image_path = render_mockup(
+                psd_obj,
+                UploadedDesign(image),
                 fit_mode=fit_mode,
                 use_mask=use_mask,
                 scale=scale,
@@ -330,16 +318,7 @@ class GenerateMockupView(APIView):
                 offset_y=offset_y,
             )
 
-            final_image = engine.generate()
-
-            output_dir = os.path.join(settings.MEDIA_ROOT, "generated")
-            os.makedirs(output_dir, exist_ok=True)
-
-            filename = f"mockup_{psd_id}.png"
-            output_path = os.path.join(output_dir, filename)
-            final_image.save(output_path)
-
-            image_url = request.build_absolute_uri(f"{settings.MEDIA_URL}generated/{filename}")
+            image_url = request.build_absolute_uri(f"{settings.MEDIA_URL}{image_path}")
             return success(data={"image": image_url}, message="Mockup generated successfully.", status_code=200)
 
         except Exception as e:
