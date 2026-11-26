@@ -1,0 +1,96 @@
+from rest_framework.test import APITestCase
+
+from apps.user.models import Address, User
+
+ADDRESS = {
+    "label": "Home",
+    "receiver_first_name": "Abdelrahman",
+    "receiver_last_name": "Mohamed",
+    "phone": "+20 100 123 4567",
+    "building": "12",
+    "street": "90 Street",
+    "floor": "3",
+    "apartment": "7",
+    "city": "New Cairo",
+    "region": "Cairo",
+}
+
+
+class AddressApiTests(APITestCase):
+    def setUp(self):
+        self.user = User.objects.create_user(email="owner@test.com", password="pass12345")
+        self.other = User.objects.create_user(email="other@test.com", password="pass12345")
+        self.client.force_authenticate(self.user)
+
+    def add(self, **changes):
+        response = self.client.post("/api/addresses/", {**ADDRESS, **changes}, format="json")
+        self.assertEqual(response.status_code, 201, response.data)
+        return response.data["data"]
+
+    def listed(self):
+        response = self.client.get("/api/addresses/")
+        self.assertEqual(response.status_code, 200)
+        return response.data["data"]
+
+    def test_requires_sign_in(self):
+        self.client.force_authenticate(None)
+        self.assertEqual(self.client.get("/api/addresses/").status_code, 401)
+
+    def test_add_and_list(self):
+        created = self.add()
+        self.assertEqual(created["phone"], "+201001234567")
+        self.assertTrue(created["is_default"])  # the first address becomes the default
+        self.assertEqual([a["id"] for a in self.listed()], [created["id"]])
+
+    def test_required_fields_and_phone_are_checked(self):
+        response = self.client.post("/api/addresses/", {**ADDRESS, "street": "   ", "phone": "abc"}, format="json")
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("phone", response.data["errors"])
+        response = self.client.post("/api/addresses/", {"label": "Work"}, format="json")
+        self.assertEqual(response.status_code, 400)
+        for field in ("building", "street", "floor", "apartment", "city", "region"):
+            self.assertIn(field, response.data["errors"])
+
+    def test_one_default_at_a_time(self):
+        first = self.add()
+        second = self.add(label="Work", is_default=True)
+        addresses = self.listed()
+        self.assertEqual([a["id"] for a in addresses if a["is_default"]], [second["id"]])
+        self.assertEqual(addresses[0]["id"], second["id"])  # the default is listed first
+
+        response = self.client.post(f"/api/addresses/{first['id']}/default/")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual([a["id"] for a in response.data["data"] if a["is_default"]], [first["id"]])
+
+    def test_edit(self):
+        created = self.add()
+        response = self.client.patch(f"/api/addresses/{created['id']}/", {"street": "  Road 9 ", "label": ""}, format="json")
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(response.data["data"]["street"], "Road 9")
+        self.assertEqual(response.data["data"]["label"], "Home")
+        self.assertEqual(response.data["data"]["building"], "12")  # untouched fields stay
+
+    def test_deleting_the_default_promotes_another(self):
+        first = self.add()
+        second = self.add(label="Work")
+        response = self.client.delete(f"/api/addresses/{first['id']}/")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual([(a["id"], a["is_default"]) for a in response.data["data"]], [(second["id"], True)])
+
+    def test_other_customers_addresses_are_invisible(self):
+        theirs = Address.objects.create(user=self.other, **{**ADDRESS, "phone": ""})
+        self.assertEqual(self.listed(), [])
+        for method, url in (
+            ("get", f"/api/addresses/{theirs.id}/"),
+            ("patch", f"/api/addresses/{theirs.id}/"),
+            ("delete", f"/api/addresses/{theirs.id}/"),
+            ("post", f"/api/addresses/{theirs.id}/default/"),
+        ):
+            self.assertEqual(getattr(self.client, method)(url, {}, format="json").status_code, 404, (method, url))
+        self.assertTrue(Address.objects.filter(pk=theirs.id).exists())
+
+    def test_limit(self):
+        for _ in range(Address.MAX_PER_USER):
+            self.add()
+        response = self.client.post("/api/addresses/", ADDRESS, format="json")
+        self.assertEqual(response.status_code, 400)

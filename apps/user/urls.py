@@ -20,6 +20,8 @@ from .views import (
     ProfileGet,
 )
 
+from .address_views import AddressDefaultView, AddressDetailView, AddressListView
+
 urlpatterns = [
     path("signup/", SignUpView.as_view(), name="signup"),
     path("signin/", SignInView.as_view(), name="signin"),
@@ -36,6 +38,11 @@ urlpatterns = [
     path('avatar-update/', UpdataProfileAvatarView.as_view(), name='avatar-update'),
     path('profile-update/', UpdateProfileView.as_view(), name='profile-update'),
     path('profile-get/', ProfileGet.as_view(), name='profile-get'),
+
+    # saved delivery addresses
+    path('addresses/', AddressListView.as_view(), name='addresses'),
+    path('addresses/<int:address_id>/', AddressDetailView.as_view(), name='address-detail'),
+    path('addresses/<int:address_id>/default/', AddressDefaultView.as_view(), name='address-default'),
 
     path("token/refresh/", CookieTokenRefreshView.as_view(), name="token_refresh"),
     path("token/verify/", CookieTokenVerifyView.as_view(), name="token_verify"),

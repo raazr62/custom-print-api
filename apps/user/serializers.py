@@ -1,7 +1,7 @@
 import re
 
 from apps.system_setting.models import AboutSystem, SystemColor
-from .models import User, UserProfile, OTP
+from .models import Address, User, UserProfile, OTP
 from rest_framework import  serializers
 from django.core.exceptions import ValidationError
 from django.contrib.auth.password_validation import validate_password
@@ -659,3 +659,38 @@ class UserProfileGetSerializer(serializers.ModelSerializer):
         if obj.user.created_at:
             return obj.user.created_at.strftime("%d %B %Y")
         return None
+
+
+class AddressSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = Address
+        fields = [
+            "id", "label", "receiver_first_name", "receiver_last_name", "phone",
+            "building", "street", "floor", "apartment", "city", "region",
+            "is_default", "created_at", "updated_at",
+        ]
+        read_only_fields = ["id", "created_at", "updated_at"]
+        extra_kwargs = {"label": {"allow_blank": True, "required": False}}  # blank -> "Home"
+
+    REQUIRED = ("building", "street", "floor", "apartment", "city", "region")
+
+    def validate(self, attrs):
+        # Trim text, and reject required fields that are only spaces.
+        for field, value in list(attrs.items()):
+            if isinstance(value, str):
+                attrs[field] = value.strip()
+        for field in self.REQUIRED:
+            if field in attrs and not attrs[field]:
+                raise serializers.ValidationError({field: "This field may not be blank."})
+        if "label" in attrs and not attrs["label"]:
+            attrs["label"] = "Home"
+        return attrs
+
+    def validate_phone(self, value):
+        """Same rules as the profile phone; blank is allowed."""
+        cleaned = re.sub(r"[\s\-().]", "", value or "")
+        if cleaned and not re.fullmatch(r"\+?\d{7,15}", cleaned):
+            raise serializers.ValidationError(
+                "Enter a valid phone number (7-15 digits, optionally starting with +)."
+            )
+        return cleaned

@@ -1,6 +1,6 @@
 from django.contrib import admin
 from unfold.admin import ModelAdmin
-from .models import User, UserProfile
+from .models import Address, User, UserProfile
 from django.utils.html import format_html
 
 @admin.register(User)
@@ -35,3 +35,11 @@ class Useruser_profileAdmin(ModelAdmin):
     list_display = ('id', 'user', 'first_name', 'last_name', 'phone', 'dob')
     list_display_links = ('id', 'user', 'first_name', 'last_name')
     search_fields = ('user__email', 'first_name', 'last_name')
+
+
+@admin.register(Address)
+class AddressAdmin(ModelAdmin):
+    list_display = ("id", "user", "label", "city", "region", "is_default", "updated_at")
+    list_filter = ("is_default", "region")
+    search_fields = ("user__email", "label", "street", "city", "receiver_first_name", "receiver_last_name", "phone")
+    raw_id_fields = ("user",)

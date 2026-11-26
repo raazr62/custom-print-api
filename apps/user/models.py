@@ -82,5 +82,33 @@ class OTP(models.Model):
         return check_password(raw_otp, self.otp)
 
 
+class Address(models.Model):
+    """A delivery address saved to the customer's account (profile Addresses tab, checkout)."""
 
+    MAX_PER_USER = 10
 
+    user = models.ForeignKey(User, on_delete=models.CASCADE, related_name="addresses")
+    label = models.CharField(max_length=50, default="Home")
+    receiver_first_name = models.CharField(max_length=50, blank=True)
+    receiver_last_name = models.CharField(max_length=50, blank=True)
+    phone = models.CharField(max_length=20, blank=True)
+    building = models.CharField(max_length=100)
+    street = models.CharField(max_length=255)
+    floor = models.CharField(max_length=20)
+    apartment = models.CharField(max_length=20)
+    city = models.CharField(max_length=100)
+    region = models.CharField(max_length=100)
+    is_default = models.BooleanField(default=False)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["-is_default", "-updated_at"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["user"], condition=models.Q(is_default=True), name="one_default_address_per_user"
+            ),
+        ]
+
+    def __str__(self):
+        return f"{self.label}: {self.building}, {self.street}, {self.city}"
