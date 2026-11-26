@@ -662,6 +662,14 @@ class UserProfileGetSerializer(serializers.ModelSerializer):
         return None
 
 
+# Address field formats (the client's spec): "Text/No" fields take letters and numbers
+# (Arabic or English) plus common address punctuation; names take letters only.
+# [^\W_] is a letter or digit in any script; [^\W\d_] is a letter in any script.
+_TEXT_OR_NUMBER = re.compile(r"(?:[^\W_]|[\s\-/,.#'()])+")
+_LETTERS = re.compile(r"(?:[^\W\d_]|[\s\-'.])+")
+_ARABIC_DIGITS = str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹", "01234567890123456789")
+
+
 class AddressSerializer(serializers.ModelSerializer):
     class Meta:
         model = Address
@@ -677,6 +685,8 @@ class AddressSerializer(serializers.ModelSerializer):
         }
 
     REQUIRED = ("building", "street", "floor", "apartment", "city", "region")
+    TEXT_OR_NUMBER_FIELDS = ("building", "street", "apartment")
+    NAME_FIELDS = ("receiver_first_name", "receiver_last_name")
 
     def validate(self, attrs):
         # Trim text, and reject required fields that are only spaces.
@@ -688,6 +698,14 @@ class AddressSerializer(serializers.ModelSerializer):
                 raise serializers.ValidationError({field: "This field may not be blank."})
         if "label" in attrs and not attrs["label"]:
             attrs["label"] = "Home"
+        for field in self.TEXT_OR_NUMBER_FIELDS:
+            value = attrs.get(field)
+            if value and (not _TEXT_OR_NUMBER.fullmatch(value) or not re.search(r"[^\W_]", value)):
+                raise serializers.ValidationError({field: "Use letters and numbers only."})
+        for field in self.NAME_FIELDS:
+            value = attrs.get(field)
+            if value and (not _LETTERS.fullmatch(value) or not re.search(r"[^\W\d_]", value)):
+                raise serializers.ValidationError({field: "Use letters only."})
 
         # Delivery is limited to the regions and areas in delivery_areas.py.
         region = attrs.get("region", getattr(self.instance, "region", None))
@@ -701,16 +719,16 @@ class AddressSerializer(serializers.ModelSerializer):
     def validate_phone(self, value):
         """Egyptian mobile: 010/011/012/015 + 8 digits. Spaces and dashes are ignored,
         and +20 / 0020 / 20 in front is turned into the leading 0. Stored as 01XXXXXXXXX."""
-        cleaned = re.sub(r"[\s\-().]", "", value or "")
+        cleaned = re.sub(r"[\s\-().]", "", (value or "").translate(_ARABIC_DIGITS))
         cleaned = re.sub(r"^(\+20|0020|20)(?=1\d{9}$)", "0", cleaned)
-        if not re.fullmatch(r"01[0125]\d{8}", cleaned):
+        if not re.fullmatch(r"01[0125][0-9]{8}", cleaned):
             raise serializers.ValidationError(
                 "Enter a valid mobile number: 11 digits starting with 010, 011, 012 or 015."
             )
         return cleaned
 
     def validate_floor(self, value):
-        value = (value or "").strip()
-        if not re.fullmatch(r"\d{1,3}", value):
+        value = (value or "").strip().translate(_ARABIC_DIGITS)
+        if not re.fullmatch(r"[0-9]{1,3}", value):
             raise serializers.ValidationError("Floor must be a number.")
         return value

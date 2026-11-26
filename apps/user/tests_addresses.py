@@ -124,6 +124,27 @@ class AddressApiTests(APITestCase):
             self.assertIn("floor", response.data["errors"])
         self.assertEqual(self.add(floor=" 0 ")["floor"], "0")
 
+    def test_text_and_name_formats(self):
+        # "Text/No" fields: letters and numbers, Arabic or English, with address punctuation
+        created = self.add(building="12B", street="شارع التحرير 9", apartment="Apt. 4/2")
+        self.assertEqual(created["street"], "شارع التحرير 9")
+        for field in ("building", "street", "apartment"):
+            for bad in ("!!!", "12 @ 3", "--", "😀"):
+                response = self.client.post("/api/addresses/", {**ADDRESS, field: bad}, format="json")
+                self.assertEqual(response.status_code, 400, (field, bad))
+                self.assertIn(field, response.data["errors"])
+        # names: letters only (optional), Arabic or English
+        self.assertEqual(self.add(receiver_first_name="عبد الرحمن", receiver_last_name="O'Neil-Smith")["receiver_first_name"], "عبد الرحمن")
+        for bad in ("Ahmed2", "123", "Ali!"):
+            response = self.client.post("/api/addresses/", {**ADDRESS, "receiver_first_name": bad}, format="json")
+            self.assertEqual(response.status_code, 400, bad)
+            self.assertIn("receiver_first_name", response.data["errors"])
+        self.assertEqual(self.add(receiver_first_name="", receiver_last_name="")["receiver_first_name"], "")
+
+    def test_arabic_digits_accepted(self):
+        created = self.add(phone="٠١٠١٢٣٤٥٦٧٨", floor="٣")
+        self.assertEqual((created["phone"], created["floor"]), ("01012345678", "3"))
+
     def test_delivery_areas_list_is_public(self):
         self.client.force_authenticate(None)
         response = self.client.get("/api/delivery-areas/")
