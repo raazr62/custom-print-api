@@ -38,7 +38,7 @@ class AddressApiTests(APITestCase):
 
     def test_add_and_list(self):
         created = self.add()
-        self.assertEqual(created["phone"], "+201001234567")
+        self.assertEqual(created["phone"], "01001234567")
         self.assertTrue(created["is_default"])  # the first address becomes the default
         self.assertEqual([a["id"] for a in self.listed()], [created["id"]])
 
@@ -102,6 +102,27 @@ class AddressApiTests(APITestCase):
         self.assertEqual(response.status_code, 400)
         response = self.client.patch(f"/api/addresses/{created['id']}/", {"region": "Cairo", "city": "Maadi"}, format="json")
         self.assertEqual(response.status_code, 200)
+
+    def test_mobile_is_required_and_egyptian(self):
+        payload = {**ADDRESS}
+        del payload["phone"]
+        response = self.client.post("/api/addresses/", payload, format="json")
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("phone", response.data["errors"])
+        for bad in ("01312345678", "0101234567", "010123456789", "11012345678", "abc"):
+            response = self.client.post("/api/addresses/", {**ADDRESS, "phone": bad}, format="json")
+            self.assertEqual(response.status_code, 400, bad)
+            self.assertIn("phone", response.data["errors"])
+        for good, stored in (("010 1234 5678", "01012345678"), ("011-1234-5678", "01112345678"),
+                             ("+201212345678", "01212345678"), ("01512345678", "01512345678")):
+            self.assertEqual(self.add(phone=good)["phone"], stored)
+
+    def test_floor_is_a_number(self):
+        for bad in ("3rd", "ground", "", "1234"):
+            response = self.client.post("/api/addresses/", {**ADDRESS, "floor": bad}, format="json")
+            self.assertEqual(response.status_code, 400, bad)
+            self.assertIn("floor", response.data["errors"])
+        self.assertEqual(self.add(floor=" 0 ")["floor"], "0")
 
     def test_delivery_areas_list_is_public(self):
         self.client.force_authenticate(None)

@@ -671,7 +671,10 @@ class AddressSerializer(serializers.ModelSerializer):
             "is_default", "created_at", "updated_at",
         ]
         read_only_fields = ["id", "created_at", "updated_at"]
-        extra_kwargs = {"label": {"allow_blank": True, "required": False}}  # blank -> "Home"
+        extra_kwargs = {
+            "label": {"allow_blank": True, "required": False},  # blank -> "Home"
+            "phone": {"required": True, "allow_blank": False},  # the receiver's mobile
+        }
 
     REQUIRED = ("building", "street", "floor", "apartment", "city", "region")
 
@@ -696,10 +699,18 @@ class AddressSerializer(serializers.ModelSerializer):
         return attrs
 
     def validate_phone(self, value):
-        """Same rules as the profile phone; blank is allowed."""
+        """Egyptian mobile: 010/011/012/015 + 8 digits. Spaces and dashes are ignored,
+        and +20 / 0020 / 20 in front is turned into the leading 0. Stored as 01XXXXXXXXX."""
         cleaned = re.sub(r"[\s\-().]", "", value or "")
-        if cleaned and not re.fullmatch(r"\+?\d{7,15}", cleaned):
+        cleaned = re.sub(r"^(\+20|0020|20)(?=1\d{9}$)", "0", cleaned)
+        if not re.fullmatch(r"01[0125]\d{8}", cleaned):
             raise serializers.ValidationError(
-                "Enter a valid phone number (7-15 digits, optionally starting with +)."
+                "Enter a valid mobile number: 11 digits starting with 010, 011, 012 or 015."
             )
         return cleaned
+
+    def validate_floor(self, value):
+        value = (value or "").strip()
+        if not re.fullmatch(r"\d{1,3}", value):
+            raise serializers.ValidationError("Floor must be a number.")
+        return value
