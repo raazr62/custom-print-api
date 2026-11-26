@@ -2,7 +2,7 @@ import json
 from django.contrib import admin
 from django.utils.html import format_html
 from unfold.admin import ModelAdmin, TabularInline
-from .models import Cart, CartItem, Order, OrderItem, OrderStatusHistory
+from .models import Cart, CartItem, Order, OrderItem, OrderStatusHistory, ShippingRate
 
 
 def render_image_badge(url, label, border_color="#007bff"):
@@ -165,15 +165,17 @@ class OrderAdmin(ModelAdmin):
         'order_number',
         'user',
         'status',
+        'shipping_region',
         'total_price_display',
         'created_at',
         'updated_at'
     )
-    list_filter = ('status', 'created_at')
+    list_filter = ('status', 'shipping_region', 'created_at')
     search_fields = ('order_number', 'user__email', 'user__username', 'shipping_address')
     list_editable = ('status',)
     inlines = [OrderStatusHistoryInline, OrderItemInline]
-    readonly_fields = ('order_number', 'created_at', 'updated_at')
+    # Shipping is fixed when the order is placed (from the region's rate); the total includes it.
+    readonly_fields = ('order_number', 'shipping_region', 'shipping_fee', 'created_at', 'updated_at')
 
     def save_model(self, request, obj, form, change):
         # Status rules are checked in Order.clean(); here we only record who made the change.
@@ -183,3 +185,11 @@ class OrderAdmin(ModelAdmin):
     @admin.display(description='Total Price')
     def total_price_display(self, obj):
         return f"${obj.total_price:.2f}"
+
+
+@admin.register(ShippingRate)
+class ShippingRateAdmin(ModelAdmin):
+    """Delivery charge per region. Checkout adds it to the order total (and so to the Paymob payment)."""
+    list_display = ("region", "price", "is_active", "updated_at")
+    list_editable = ("price", "is_active")
+    readonly_fields = ("updated_at",)

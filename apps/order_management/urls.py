@@ -7,6 +7,8 @@ from .views import (
     OrderListView,
     OrderDetailView,
     TrackOrderView,
+    ShippingRateListView,
+    ShippingRateDetailView,
 )
 
 urlpatterns = [
@@ -16,5 +18,7 @@ urlpatterns = [
     path('orders/checkout/', CheckoutView.as_view(), name='order-checkout'),
     path('orders/track/<str:order_number>/', TrackOrderView.as_view(), name='order-track'),
     path('orders/', OrderListView.as_view(), name='order-list'),
+    path('shipping-rates/', ShippingRateListView.as_view(), name='shipping-rates'),
+    path('shipping-rates/<str:region>/', ShippingRateDetailView.as_view(), name='shipping-rate-detail'),
     path('orders/<str:order_id>/', OrderDetailView.as_view(), name='order-detail'),
 ]

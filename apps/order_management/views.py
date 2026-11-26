@@ -27,6 +27,10 @@ def get_or_create_cart(request):
     return cart
 
 
+from rest_framework.permissions import IsAdminUser
+from .models import ShippingRate
+from .serializers import ShippingRateSerializer
+
 class CartView(APIView):
     permission_classes = [IsAuthenticated]
 
@@ -173,3 +177,39 @@ class TrackOrderView(APIView):
                 status_code=404,
             )
         return success(data=TrackOrderSerializer(order).data, message="Order status retrieved successfully.", status_code=200)
+
+
+class ShippingRateListView(APIView):
+    """
+    GET /api/shipping-rates/ -> the active delivery charge per region (public; used by checkout).
+    Admins (is_staff) also see inactive regions.
+    """
+    permission_classes = [AllowAny]
+
+    def get(self, request):
+        rates = ShippingRate.objects.all()
+        if not (request.user and request.user.is_staff):
+            rates = rates.filter(is_active=True)
+        return success(data=ShippingRateSerializer(rates, many=True).data, message="Shipping rates retrieved successfully.")
+
+
+class ShippingRateDetailView(APIView):
+    """
+    PUT/PATCH /api/shipping-rates/<region>/ -> admin sets a region's price and/or is_active,
+    e.g. {"price": "75.00"}. Creates the rate if the region (Cairo / Giza) has none yet.
+    """
+    permission_classes = [IsAdminUser]
+
+    def patch(self, request, region):
+        from apps.user.delivery_areas import REGIONS
+
+        if region not in REGIONS:
+            return error(message=f"Unknown region. Use one of: {', '.join(REGIONS)}.", status_code=404)
+        rate = ShippingRate.objects.filter(region=region).first()
+        serializer = ShippingRateSerializer(rate, data=request.data, partial=rate is not None)
+        if not serializer.is_valid():
+            return error(message="Please check the shipping rate.", errors=serializer.errors)
+        rate = serializer.save(region=region)
+        return success(data=ShippingRateSerializer(rate).data, message=f"Shipping rate for {region} saved.")
+
+    put = patch

@@ -3,7 +3,7 @@ from django.core.files.base import ContentFile
 from django.conf import settings
 from rest_framework import serializers
 from apps.psd_management.models import Product
-from .models import Cart, CartItem, Order, OrderItem
+from .models import Cart, CartItem, Order, OrderItem, ShippingRate
 
 
 def get_absolute_media_url(image_field, request):
@@ -412,6 +412,7 @@ class OrderTimelineMixin(serializers.Serializer):
 class OrderSerializer(OrderTimelineMixin, serializers.ModelSerializer):
     items = OrderItemSerializer(many=True, read_only=True)
     items_count = serializers.SerializerMethodField()
+    items_total = serializers.SerializerMethodField()
 
     class Meta:
         model = Order
@@ -420,6 +421,9 @@ class OrderSerializer(OrderTimelineMixin, serializers.ModelSerializer):
             'order_number',
             'user',
             'total_price',
+            'items_total',
+            'shipping_fee',
+            'shipping_region',
             'status',
             'status_label',
             'timeline',
@@ -433,6 +437,9 @@ class OrderSerializer(OrderTimelineMixin, serializers.ModelSerializer):
 
     def get_items_count(self, obj):
         return sum(item.quantity for item in obj.items.all())
+
+    def get_items_total(self, obj):
+        return f"{obj.total_price - obj.shipping_fee:.2f}"
 
 
 class TrackOrderItemSerializer(serializers.ModelSerializer):
@@ -455,9 +462,32 @@ class TrackOrderSerializer(OrderTimelineMixin, serializers.ModelSerializer):
         fields = ['order_number', 'status', 'status_label', 'timeline', 'items', 'created_at', 'updated_at']
 
 
+class ShippingRateSerializer(serializers.ModelSerializer):
+    region_ar = serializers.SerializerMethodField()
+
+    class Meta:
+        model = ShippingRate
+        fields = ["region", "region_ar", "price", "is_active", "updated_at"]
+        read_only_fields = ["region", "region_ar", "updated_at"]
+
+    def get_region_ar(self, obj):
+        from apps.user.delivery_areas import REGIONS
+
+        return REGIONS.get(obj.region, {}).get("ar", "")
+
+
 class CheckoutSerializer(serializers.Serializer):
     shipping_address = serializers.CharField(required=False, allow_blank=True)
+    # Region of the delivery address: its shipping rate is added to the order total
+    shipping_region = serializers.CharField()
     notes = serializers.CharField(required=False, allow_blank=True)
+
+    def validate_shipping_region(self, value):
+        rate = ShippingRate.objects.filter(region=value.strip(), is_active=True).first()
+        if not rate:
+            raise serializers.ValidationError("We don't deliver to this region yet.")
+        self._shipping_rate = rate
+        return rate.region
 
     def save(self, cart=None, user=None, **kwargs):
         cart = cart or kwargs.get('cart') or self.context.get('cart')
@@ -472,11 +502,15 @@ class CheckoutSerializer(serializers.Serializer):
         if not cart_items.exists():
             raise serializers.ValidationError("Cannot checkout with an empty cart.")
 
-        total_price = cart.total_price
+        # The fee comes from the admin's rate for the region, never from the browser
+        shipping_fee = self._shipping_rate.price
+        total_price = cart.total_price + shipping_fee
 
         order = Order.objects.create(
             user=user if (user and user.is_authenticated) else None,
             total_price=total_price,
+            shipping_region=self.validated_data['shipping_region'],
+            shipping_fee=shipping_fee,
             shipping_address=self.validated_data.get('shipping_address', ''),
             notes=self.validated_data.get('notes', ''),
             status=Order.Status.PENDING_PAYMENT

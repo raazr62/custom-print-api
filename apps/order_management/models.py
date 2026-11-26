@@ -1,5 +1,6 @@
 import secrets
 from django.core.exceptions import ValidationError
+from django.core.validators import MinValueValidator
 from django.db import models
 from django.conf import settings
 from apps.psd_management.models import Product
@@ -107,7 +108,10 @@ class Order(models.Model):
         blank=True,
         related_name='orders'
     )
+    # Items + shipping: the amount the customer pays (and Paymob charges)
     total_price = models.DecimalField(max_digits=10, decimal_places=2, default=0.00)
+    shipping_region = models.CharField(max_length=100, blank=True, default="")
+    shipping_fee = models.DecimalField(max_digits=10, decimal_places=2, default=0.00)
     status = models.CharField(max_length=20, choices=Status.choices, default=Status.PENDING_PAYMENT)
     shipping_address = models.TextField(null=True, blank=True)
     notes = models.TextField(null=True, blank=True)
@@ -247,3 +251,26 @@ class OrderItem(models.Model):
     def __str__(self):
         name = self.product_name or (self.product.name if self.product else "Product")
         return f"{self.quantity}x {name} (Order {self.order.order_number})"
+
+
+class ShippingRate(models.Model):
+    """Delivery charge per region (Cairo, Giza), set by the admin. Added to the order total at checkout."""
+
+    region = models.CharField(max_length=100, unique=True)
+    price = models.DecimalField(max_digits=10, decimal_places=2, validators=[MinValueValidator(0)])
+    is_active = models.BooleanField(default=True, help_text="Untick to stop taking orders for this region.")
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["region"]
+        verbose_name = "Shipping rate"
+        verbose_name_plural = "Shipping rates"
+
+    def clean(self):
+        from apps.user.delivery_areas import REGIONS
+
+        if self.region not in REGIONS:
+            raise ValidationError({"region": f"Choose one of: {', '.join(REGIONS)}."})
+
+    def __str__(self):
+        return f"{self.region}: {self.price} EGP"
