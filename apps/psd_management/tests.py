@@ -247,3 +247,52 @@ class MockupReuseTests(TestCase):
         self.assertEqual(response.status_code, 500)
         self.assertTrue(os.path.exists(self.file(self.generate("red"))))
         self.assertEqual(len(os.listdir(os.path.join(self.media, "generated"))), 1)
+
+
+class PsdTemplateFixesTests(SimpleTestCase):
+    """Smart-object data that some mockup PSDs store differently."""
+
+    def test_slices_in_canvas_coordinates_are_rescaled(self):
+        from apps.psd_management.services.mockup_engine import _slices_in_local_space
+
+        # White Cap: a 535 x 266 smart object with slices stored as canvas positions
+        self.assertEqual(_slices_in_local_space([272.0, 807.0], 535.0).tolist(), [0.0, 535.0])
+        self.assertEqual(_slices_in_local_space([312.0, 445.0, 578.0], 266.0).tolist(), [0.0, 133.0, 266.0])
+
+    def test_slices_in_local_coordinates_are_kept(self):
+        from apps.psd_management.services.mockup_engine import _slices_in_local_space
+
+        self.assertEqual(_slices_in_local_space([0.0, 200.0, 535.0], 535.0).tolist(), [0.0, 200.0, 535.0])
+        self.assertEqual(_slices_in_local_space([5.0, 540.0], 535.0).tolist(), [5.0, 540.0])  # within 5 %
+
+    def test_template_helper_smart_objects_keep_their_pixels(self):
+        from types import SimpleNamespace
+        from apps.psd_management.services.mockup_engine import is_design_smart_object
+
+        layer = lambda name, kind="smartobject": SimpleNamespace(name=name, kind=kind)
+        for name in ("front_surface", "Rectangle 1", "Design"):
+            self.assertTrue(is_design_smart_object(layer(name)), name)
+        for name in ("Background copy 4", "Shadow", "highlight overlay"):
+            self.assertFalse(is_design_smart_object(layer(name)), name)
+        self.assertFalse(is_design_smart_object(layer("front_surface", kind="pixel")))
+
+
+class EditorShapeTests(SimpleTestCase):
+    """The editor canvas has the shape of the print area, not of its outline in the photo."""
+
+    def layer(self, placed):
+        return [{"name": "front_surface", "id": 2, "left": 268, "top": 272, "right": 813, "bottom": 623, "placedLayer": placed}]
+
+    def test_canvas_uses_the_print_area_size(self):
+        from apps.psd_management.utils.extract_psd_shape import extract_shapes
+
+        shape = extract_shapes(self.layer({"width": 535.0, "height": 266.0}))[0]
+        self.assertEqual((shape["width"], shape["height"]), (535, 266))
+        self.assertEqual((shape["bbox_width"], shape["bbox_height"]), (545, 351))
+        self.assertEqual((shape["x"], shape["y"]), (268, 272))
+
+    def test_without_a_recorded_size_the_outline_is_used(self):
+        from apps.psd_management.utils.extract_psd_shape import extract_shapes
+
+        shape = extract_shapes(self.layer({}))[0]
+        self.assertEqual((shape["width"], shape["height"]), (545, 351))

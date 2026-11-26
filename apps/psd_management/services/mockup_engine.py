@@ -145,12 +145,44 @@ def get_flat_layer_list(container):
     return layers
 
 
+# Smart objects with these words in their name are part of the mockup template
+# (lighting copies such as "Background copy 4", shadows, highlights), not design slots.
+NON_DESIGN_SMART_OBJECT_KEYWORDS = ("background", "shadow", "highlight")
+
+
+def is_design_smart_object(layer):
+    """
+    True only for smart objects that receive the customer's design. Template helper
+    layers are smart objects too, but must keep their original pixels: replacing
+    them puts a faded second copy of the design on the product.
+    """
+    if getattr(layer, "kind", None) != "smartobject":
+        return False
+    name = str(getattr(layer, "name", "")).lower()
+    return not any(keyword in name for keyword in NON_DESIGN_SMART_OBJECT_KEYWORDS)
+
+
 def list_smart_object_layers(psd):
     return [
         l
         for l in get_flat_layer_list(psd)
         if getattr(l, "kind", None) == "smartobject"
     ]
+
+
+def _slices_in_local_space(slices, size):
+    """
+    Quilt slice positions must be in the smart object's own coordinates (0..size).
+    Some PSDs store them in canvas coordinates instead (e.g. 272..807 for a 535 px
+    wide object); read as-is, the design is sampled outside its own pixels and
+    nothing shows on the product. Those are rescaled to 0..size.
+    """
+    values = np.array(slices, dtype=np.float64)
+    if len(values) > 1:
+        low, high = float(values.min()), float(values.max())
+        if high > size * 1.05 and (high - low) > 1e-3:
+            values = (values - low) / (high - low) * size
+    return values
 
 
 def extract_smart_object_data(psd, target_layer, fallback_layer_json=None):
@@ -285,8 +317,8 @@ def extract_smart_object_data(psd, target_layer, fallback_layer_json=None):
                     ),
                     "dst_x": dst_x_arr,
                     "dst_y": dst_y_arr,
-                    "quilt_slice_x": np.array(q_slice_x, dtype=np.float64),
-                    "quilt_slice_y": np.array(q_slice_y, dtype=np.float64),
+                    "quilt_slice_x": _slices_in_local_space(q_slice_x, local_w),
+                    "quilt_slice_y": _slices_in_local_space(q_slice_y, local_h),
                 }
 
                 # Correct trnf_quad placement using deform envelope bounds
@@ -376,8 +408,8 @@ def extract_smart_object_data(psd, target_layer, fallback_layer_json=None):
                     "bounds": (0, 0, local_w, local_h),
                     "dst_x": dst_x_arr,
                     "dst_y": dst_y_arr,
-                    "quilt_slice_x": np.array(qsx, dtype=np.float64),
-                    "quilt_slice_y": np.array(qsy, dtype=np.float64),
+                    "quilt_slice_x": _slices_in_local_space(qsx, local_w),
+                    "quilt_slice_y": _slices_in_local_space(qsy, local_h),
                 }
                 min_x, max_x = float(dst_x_arr.min()), float(dst_x_arr.max())
                 min_y, max_y = float(dst_y_arr.min()), float(dst_y_arr.max())
@@ -1108,10 +1140,7 @@ class MockupEngine:
                 if layer.opacity > 1
                 else float(layer.opacity)
             )
-            is_design = (
-                getattr(layer, "kind", None) == "smartobject"
-                and self.user_pil is not None
-            )
+            is_design = is_design_smart_object(layer) and self.user_pil is not None
             white_is_transparent = (
                 is_design
                 and normalize_blend_mode(blend_mode) in WHITE_TRANSPARENT_BLEND_MODES
