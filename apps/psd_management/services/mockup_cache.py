@@ -21,6 +21,12 @@ from .mockup_engine import MockupEngine
 
 GENERATED_DIR = "generated"
 
+# Saved mockups are for viewing (editor, preview, cart, orders); printing uses the
+# customer's uploaded design. Full-size PNGs were up to 4 MB, slow to download and
+# too slow for the frontend's image optimizer (it gives up after 7 s).
+OUTPUT_MAX_SIDE = 2000
+OUTPUT_JPEG_QUALITY = 90
+
 
 def _hash_files(*modules):
     digest = hashlib.sha256()
@@ -60,6 +66,7 @@ def _cache_key(psd_obj, design, options):
         psd_obj.mesh_json,
         design.digest,
         options,
+        ("jpeg", OUTPUT_MAX_SIDE, OUTPUT_JPEG_QUALITY),
     ]
     serialized = json.dumps(parts, sort_keys=True, default=str)
     return hashlib.sha256(serialized.encode("utf-8")).hexdigest()
@@ -76,7 +83,7 @@ def render_mockup(
     offset_y=None,
 ):
     """
-    Returns the media path ("generated/<name>.png") of `design` rendered on
+    Returns the media path ("generated/<name>.jpg") of `design` rendered on
     `psd_obj`, rendering it only when it isn't already there.
     """
     options = {
@@ -87,7 +94,7 @@ def render_mockup(
         "offset_y": offset_y,
     }
     key = _cache_key(psd_obj, design, options)
-    filename = f"mockup_{psd_obj.id}_{key[:40]}.png"
+    filename = f"mockup_{psd_obj.id}_{key[:40]}.jpg"
     output_dir = os.path.join(settings.MEDIA_ROOT, GENERATED_DIR)
     output_path = os.path.join(output_dir, filename)
 
@@ -104,7 +111,13 @@ def render_mockup(
         os.makedirs(output_dir, exist_ok=True)
         temp_path = os.path.join(output_dir, f".{uuid.uuid4().hex}.tmp")
         try:
-            image.save(temp_path, format="PNG")
+            if max(image.size) > OUTPUT_MAX_SIDE:
+                image = image.copy()
+                image.thumbnail((OUTPUT_MAX_SIDE, OUTPUT_MAX_SIDE), Image.Resampling.LANCZOS)
+            # 4:4:4 keeps small text and thin lines in designs sharp
+            image.convert("RGB").save(
+                temp_path, format="JPEG", quality=OUTPUT_JPEG_QUALITY, subsampling=0, optimize=True
+            )
             os.replace(temp_path, output_path)
         except BaseException:
             if os.path.exists(temp_path):

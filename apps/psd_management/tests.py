@@ -225,7 +225,8 @@ class MockupReuseTests(TestCase):
         self.assertNotEqual(red, blue)
         for url, pixel in ((red, (255, 0, 0)), (blue, (0, 0, 255))):
             with Image.open(self.file(url)) as image:
-                self.assertEqual(image.getpixel((0, 0)), pixel)
+                # JPEG: allow a few levels of compression difference
+                self.assertTrue(all(abs(a - b) <= 4 for a, b in zip(image.getpixel((0, 0)), pixel)))
 
     def test_replaced_psd_is_rendered_again(self):
         first = self.generate("red")
@@ -247,6 +248,18 @@ class MockupReuseTests(TestCase):
         self.assertEqual(response.status_code, 500)
         self.assertTrue(os.path.exists(self.file(self.generate("red"))))
         self.assertEqual(len(os.listdir(os.path.join(self.media, "generated"))), 1)
+
+    def test_saved_as_a_small_jpeg(self):
+        with patch.object(FakeEngine, "generate", lambda self: Image.new("RGB", (3000, 2400), (200, 30, 30))):
+            url = self.generate("red")
+        self.assertTrue(url.endswith(".jpg"))
+        with Image.open(self.file(url)) as image:
+            self.assertEqual(image.format, "JPEG")
+            self.assertEqual(image.size, (2000, 1600))
+
+    def test_small_renders_keep_their_size(self):
+        with Image.open(self.file(self.generate("red"))) as image:
+            self.assertEqual(image.size, (8, 8))
 
 
 class PsdTemplateFixesTests(SimpleTestCase):
