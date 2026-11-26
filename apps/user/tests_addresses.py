@@ -89,6 +89,31 @@ class AddressApiTests(APITestCase):
             self.assertEqual(getattr(self.client, method)(url, {}, format="json").status_code, 404, (method, url))
         self.assertTrue(Address.objects.filter(pk=theirs.id).exists())
 
+    def test_only_cairo_and_giza_areas(self):
+        response = self.client.post("/api/addresses/", {**ADDRESS, "region": "Alexandria", "city": "Alexandria"}, format="json")
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("region", response.data["errors"])
+        response = self.client.post("/api/addresses/", {**ADDRESS, "region": "Giza", "city": "New Cairo"}, format="json")
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("city", response.data["errors"])
+        created = self.add(region="Giza", city="Sheikh Zayed – First District")
+        # Changing only the region has to bring an area of that region with it
+        response = self.client.patch(f"/api/addresses/{created['id']}/", {"region": "Cairo"}, format="json")
+        self.assertEqual(response.status_code, 400)
+        response = self.client.patch(f"/api/addresses/{created['id']}/", {"region": "Cairo", "city": "Maadi"}, format="json")
+        self.assertEqual(response.status_code, 200)
+
+    def test_delivery_areas_list_is_public(self):
+        self.client.force_authenticate(None)
+        response = self.client.get("/api/delivery-areas/")
+        self.assertEqual(response.status_code, 200)
+        regions = response.data["data"]
+        self.assertEqual([r["value"] for r in regions], ["Cairo", "Giza"])
+        cairo_areas = [a["value"] for g in regions[0]["groups"] for a in g["areas"]]
+        self.assertIn("New Cairo", cairo_areas)
+        self.assertEqual(len(cairo_areas), len(set(cairo_areas)))
+        self.assertEqual(regions[1]["ar"], "الجيزة")
+
     def test_limit(self):
         for _ in range(Address.MAX_PER_USER):
             self.add()

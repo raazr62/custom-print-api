@@ -7,15 +7,17 @@ GET    /api/addresses/<id>/            -> one address
 PATCH  /api/addresses/<id>/            -> edit (PUT works too; both are partial)
 DELETE /api/addresses/<id>/            -> remove (the newest remaining one becomes the default)
 POST   /api/addresses/<id>/default/    -> make it the default
+GET    /api/delivery-areas/            -> regions and their areas (public)
 
 Customers only see and change their own addresses: anyone else's id is a 404.
 """
 from django.db import transaction
-from rest_framework.permissions import IsAuthenticated
+from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.views import APIView
 
 from apps.utils.helpers import error, success
 
+from .delivery_areas import delivery_areas_payload
 from .models import Address
 from .serializers import AddressSerializer
 
@@ -112,3 +114,12 @@ class AddressDefaultView(APIView):
             return error(message="Address not found.", status_code=404)
         _make_default(request.user, address)
         return success(data=_list(request.user), message="Default address updated.")
+
+
+class DeliveryAreasView(APIView):
+    """The regions we deliver to and their areas, grouped, in English and Arabic."""
+    permission_classes = [AllowAny]
+    authentication_classes = []
+
+    def get(self, request):
+        return success(data=delivery_areas_payload(), message="Delivery areas retrieved successfully.")

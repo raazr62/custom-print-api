@@ -2,6 +2,7 @@ import re
 
 from apps.system_setting.models import AboutSystem, SystemColor
 from .models import Address, User, UserProfile, OTP
+from .delivery_areas import AREAS_BY_REGION
 from rest_framework import  serializers
 from django.core.exceptions import ValidationError
 from django.contrib.auth.password_validation import validate_password
@@ -684,6 +685,14 @@ class AddressSerializer(serializers.ModelSerializer):
                 raise serializers.ValidationError({field: "This field may not be blank."})
         if "label" in attrs and not attrs["label"]:
             attrs["label"] = "Home"
+
+        # Delivery is limited to the regions and areas in delivery_areas.py.
+        region = attrs.get("region", getattr(self.instance, "region", None))
+        city = attrs.get("city", getattr(self.instance, "city", None))
+        if "region" in attrs and region not in AREAS_BY_REGION:
+            raise serializers.ValidationError({"region": "We currently deliver to Cairo and Giza only."})
+        if ("region" in attrs or "city" in attrs) and city not in AREAS_BY_REGION.get(region, ()):
+            raise serializers.ValidationError({"city": f"Choose an area in {region}."})
         return attrs
 
     def validate_phone(self, value):

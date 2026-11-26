@@ -20,7 +20,7 @@ from .views import (
     ProfileGet,
 )
 
-from .address_views import AddressDefaultView, AddressDetailView, AddressListView
+from .address_views import AddressDefaultView, AddressDetailView, AddressListView, DeliveryAreasView
 
 urlpatterns = [
     path("signup/", SignUpView.as_view(), name="signup"),
@@ -43,6 +43,7 @@ urlpatterns = [
     path('addresses/', AddressListView.as_view(), name='addresses'),
     path('addresses/<int:address_id>/', AddressDetailView.as_view(), name='address-detail'),
     path('addresses/<int:address_id>/default/', AddressDefaultView.as_view(), name='address-default'),
+    path('delivery-areas/', DeliveryAreasView.as_view(), name='delivery-areas'),
 
     path("token/refresh/", CookieTokenRefreshView.as_view(), name="token_refresh"),
     path("token/verify/", CookieTokenVerifyView.as_view(), name="token_verify"),
