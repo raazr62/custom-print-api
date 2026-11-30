@@ -70,3 +70,34 @@ class SystemColor(models.Model):
 
     def __str__(self):
         return self.name
+
+
+class BankTransferInfo(models.Model):
+    """
+    Bank details shown at checkout for "Instapay / transfer" payments.
+    A single record: the admin edits it, the checkout reads it from /api/bank-info/.
+    """
+
+    bank_name = models.CharField(max_length=100, help_text="e.g. QNB")
+    account_name = models.CharField(max_length=150, help_text="Name on the account")
+    account_number = models.CharField(max_length=50)
+    iban = models.CharField("IBAN", max_length=50, blank=True, help_text="Optional")
+    instapay_address = models.CharField(
+        "InstaPay address", max_length=100, blank=True, help_text="Optional, e.g. giftkhana@instapay"
+    )
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        verbose_name = "Bank transfer info"
+        verbose_name_plural = "Bank transfer info"
+
+    def save(self, *args, **kwargs):
+        self.pk = 1  # only one record
+        super().save(*args, **kwargs)
+
+    @classmethod
+    def get_solo(cls):
+        return cls.objects.filter(pk=1).first()
+
+    def __str__(self):
+        return f"{self.bank_name} - {self.account_number}"

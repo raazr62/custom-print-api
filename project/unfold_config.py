@@ -103,6 +103,11 @@ def get_unfold_settings():
                             "icon": "local_shipping",
                             "link": reverse_lazy("admin:order_management_shippingrate_changelist"),
                         },
+                        {
+                            "title": _("Bank Transfer Info"),
+                            "icon": "account_balance",
+                            "link": reverse_lazy("admin:system_setting_banktransferinfo_changelist"),
+                        },
                     ],
                 },
                 {

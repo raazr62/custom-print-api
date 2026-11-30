@@ -2,7 +2,9 @@ from django import forms
 from django.contrib import admin
 from django.utils.html import format_html
 from unfold.admin import ModelAdmin
-from .models import AboutSystem, DynamicPages, SMTPSetting, SocialMedia, SystemColor
+from django.shortcuts import redirect
+from django.urls import reverse
+from .models import AboutSystem, BankTransferInfo, DynamicPages, SMTPSetting, SocialMedia, SystemColor
 @admin.register(AboutSystem)
 
 class AboutSystemAdmin(ModelAdmin):
@@ -79,3 +81,32 @@ class SystemColorAdmin(ModelAdmin):
     list_display_links = ("id", "name", "code",)
 
 
+@admin.register(BankTransferInfo)
+class BankTransferInfoAdmin(ModelAdmin):
+    """The bank details customers see for "Instapay / transfer" at checkout."""
+
+    fields = ("bank_name", "account_name", "account_number", "iban", "instapay_address", "updated_at")
+    readonly_fields = ("updated_at",)
+
+    def has_add_permission(self, request):
+        return not BankTransferInfo.objects.exists()
+
+    def has_delete_permission(self, request, obj=None):
+        return False
+
+    def changelist_view(self, request, extra_context=None):
+        # Single record: go straight to its form (or the add form if it doesn't exist yet)
+        info = BankTransferInfo.get_solo()
+        if info:
+            return redirect(reverse("admin:system_setting_banktransferinfo_change", args=[info.pk]))
+        return redirect(reverse("admin:system_setting_banktransferinfo_add"))
+
+    def response_change(self, request, obj):
+        # Stay on the form after saving (there is no list to go back to)
+        if "_continue" not in request.POST and "_addanother" not in request.POST:
+            self.message_user(request, "Bank details saved. Checkout shows them right away.")
+            return redirect(reverse("admin:system_setting_banktransferinfo_change", args=[obj.pk]))
+        return super().response_change(request, obj)
+
+    def response_add(self, request, obj, post_url_continue=None):
+        return redirect(reverse("admin:system_setting_banktransferinfo_change", args=[obj.pk]))
