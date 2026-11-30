@@ -89,6 +89,23 @@ def get_unfold_settings():
                     ],
                 },
                 {
+                    "title": _("Orders & Shipping"),
+                    "separator": True,
+                    "collapsible": True,
+                    "items": [
+                        {
+                            "title": _("Orders"),
+                            "icon": "shopping_bag",
+                            "link": reverse_lazy("admin:order_management_order_changelist"),
+                        },
+                        {
+                            "title": _("Shipping Rates"),
+                            "icon": "local_shipping",
+                            "link": reverse_lazy("admin:order_management_shippingrate_changelist"),
+                        },
+                    ],
+                },
+                {
                     "title": _("System Setting"),
                     "separator": True,
                     "collapsible": True,
