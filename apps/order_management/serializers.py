@@ -399,9 +399,26 @@ def build_order_timeline(order):
     ]
 
 
+PAYMENT_UNDER_REVIEW_LABEL = "Payment under review"
+
+
+def payment_under_review(order):
+    """Awaiting payment, but the customer sent an InstaPay transfer that the admin hasn't checked yet."""
+    return order.status == Order.Status.PENDING_PAYMENT and any(
+        t.payment_gateway == "instapay" and t.status == "pending" for t in order.transactions.all()
+    )
+
+
 class OrderTimelineMixin(serializers.Serializer):
-    status_label = serializers.CharField(source='get_status_display', read_only=True)
+    status_label = serializers.SerializerMethodField()
+    payment_under_review = serializers.SerializerMethodField()
     timeline = serializers.SerializerMethodField()
+
+    def get_status_label(self, obj):
+        return PAYMENT_UNDER_REVIEW_LABEL if payment_under_review(obj) else obj.get_status_display()
+
+    def get_payment_under_review(self, obj):
+        return payment_under_review(obj)
 
     def get_timeline(self, obj):
         return [
@@ -429,6 +446,7 @@ class OrderSerializer(OrderTimelineMixin, serializers.ModelSerializer):
             'shipping_region',
             'status',
             'status_label',
+            'payment_under_review',
             'timeline',
             'payment_method',
             'transfer_submitted',
@@ -477,7 +495,7 @@ class TrackOrderSerializer(OrderTimelineMixin, serializers.ModelSerializer):
 
     class Meta:
         model = Order
-        fields = ['order_number', 'status', 'status_label', 'timeline', 'items', 'created_at', 'updated_at']
+        fields = ['order_number', 'status', 'status_label', 'payment_under_review', 'timeline', 'items', 'created_at', 'updated_at']
 
 
 class ShippingRateSerializer(serializers.ModelSerializer):

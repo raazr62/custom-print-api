@@ -95,6 +95,16 @@ class PaymentFlowTests(APITestCase):
                          ("pending_payment", "instapay", True, "IPN-778899"))
         trx = Transaction.objects.get(order__order_number=data["order_number"])
         self.assertEqual((trx.payment_gateway, trx.status, trx.amount, trx.user), ("instapay", "pending", Decimal("150.00"), self.user))
+        # The customer already paid: "Payment under review", not "Awaiting payment" (also on public tracking)
+        self.assertEqual((data["status_label"], data["payment_under_review"]), ("Payment under review", True))
+        self.client.force_authenticate(None)
+        tracked = self.client.get(f"/api/orders/track/{data['order_number']}/").data["data"]
+        self.assertEqual((tracked["status"], tracked["status_label"], tracked["payment_under_review"]), ("pending_payment", "Payment under review", True))
+        self.assertNotIn("transfer_reference", tracked)
+        # Rejected by the admin -> back to "Awaiting payment"
+        trx.mark_failed()
+        tracked = self.client.get(f"/api/orders/track/{data['order_number']}/").data["data"]
+        self.assertEqual((tracked["status_label"], tracked["payment_under_review"]), ("Awaiting payment", False))
 
     def test_instapay_with_screenshot(self):
         response = self.checkout(payment_method="instapay", transfer_screenshot=png())

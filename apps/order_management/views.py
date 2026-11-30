@@ -128,7 +128,7 @@ class CheckoutView(APIView):
 
 
 def orders_with_details():
-    return Order.objects.prefetch_related('items__product', 'status_history')
+    return Order.objects.prefetch_related('items__product', 'status_history', 'transactions')
 
 
 class OrderListView(APIView):
