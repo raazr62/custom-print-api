@@ -1,5 +1,6 @@
 import os
 from django.core.files.base import ContentFile
+from django.core.validators import FileExtensionValidator
 from django.conf import settings
 from rest_framework import serializers
 from apps.psd_management.models import Product
@@ -413,6 +414,8 @@ class OrderSerializer(OrderTimelineMixin, serializers.ModelSerializer):
     items = OrderItemSerializer(many=True, read_only=True)
     items_count = serializers.SerializerMethodField()
     items_total = serializers.SerializerMethodField()
+    transfer_submitted = serializers.SerializerMethodField()
+    transfer_reference = serializers.SerializerMethodField()
 
     class Meta:
         model = Order
@@ -427,6 +430,9 @@ class OrderSerializer(OrderTimelineMixin, serializers.ModelSerializer):
             'status',
             'status_label',
             'timeline',
+            'payment_method',
+            'transfer_submitted',
+            'transfer_reference',
             'shipping_address',
             'notes',
             'items',
@@ -440,6 +446,18 @@ class OrderSerializer(OrderTimelineMixin, serializers.ModelSerializer):
 
     def get_items_total(self, obj):
         return f"{obj.total_price - obj.shipping_fee:.2f}"
+
+    def _transfer(self, obj):
+        # Latest InstaPay proof the customer sent for this order (not a rejected one)
+        transfers = [t for t in obj.transactions.all() if t.payment_gateway == "instapay" and t.status in ("pending", "successful")]
+        return max(transfers, key=lambda t: t.created_at) if transfers else None
+
+    def get_transfer_submitted(self, obj):
+        return self._transfer(obj) is not None
+
+    def get_transfer_reference(self, obj):
+        transfer = self._transfer(obj)
+        return transfer.transfer_reference if transfer else ""
 
 
 class TrackOrderItemSerializer(serializers.ModelSerializer):
@@ -476,11 +494,38 @@ class ShippingRateSerializer(serializers.ModelSerializer):
         return REGIONS.get(obj.region, {}).get("ar", "")
 
 
+MAX_TRANSFER_SCREENSHOT_MB = 5
+
+
 class CheckoutSerializer(serializers.Serializer):
     shipping_address = serializers.CharField(required=False, allow_blank=True)
     # Region of the delivery address: its shipping rate is added to the order total
     shipping_region = serializers.CharField()
     notes = serializers.CharField(required=False, allow_blank=True)
+    payment_method = serializers.ChoiceField(choices=Order.PaymentMethod.choices, default=Order.PaymentMethod.PAYMOB)
+    # InstaPay / bank transfer proof: the transaction number and/or a screenshot (at least one)
+    transfer_reference = serializers.CharField(required=False, allow_blank=True, max_length=100)
+    transfer_screenshot = serializers.ImageField(
+        required=False, allow_null=True,
+        validators=[FileExtensionValidator(["jpg", "jpeg", "png", "webp"])],
+    )
+
+    def validate_transfer_screenshot(self, image):
+        if image and image.size > MAX_TRANSFER_SCREENSHOT_MB * 1024 * 1024:
+            raise serializers.ValidationError(f"The screenshot must be smaller than {MAX_TRANSFER_SCREENSHOT_MB} MB.")
+        return image
+
+    def validate(self, attrs):
+        if attrs.get("payment_method") == Order.PaymentMethod.INSTAPAY:
+            attrs["transfer_reference"] = (attrs.get("transfer_reference") or "").strip()
+            if not attrs["transfer_reference"] and not attrs.get("transfer_screenshot"):
+                raise serializers.ValidationError({
+                    "transfer_reference": "Add the transaction number or a screenshot of your transfer."
+                })
+        else:
+            attrs.pop("transfer_reference", None)
+            attrs.pop("transfer_screenshot", None)
+        return attrs
 
     def validate_shipping_region(self, value):
         rate = ShippingRate.objects.filter(region=value.strip(), is_active=True).first()
@@ -513,6 +558,7 @@ class CheckoutSerializer(serializers.Serializer):
             shipping_fee=shipping_fee,
             shipping_address=self.validated_data.get('shipping_address', ''),
             notes=self.validated_data.get('notes', ''),
+            payment_method=self.validated_data['payment_method'],
             status=Order.Status.PENDING_PAYMENT
         )
 
@@ -537,6 +583,22 @@ class CheckoutSerializer(serializers.Serializer):
             copy_image_field(item.customized_back_image, order_item.customized_back_image)
 
             order_item.save()
+
+        if order.payment_method == Order.PaymentMethod.INSTAPAY:
+            # The transfer proof waits for the admin: the order stays "Awaiting payment"
+            # until the admin confirms the money arrived (then it moves to Processing).
+            from apps.payment_management.models import Transaction
+
+            Transaction.objects.create(
+                order=order,
+                user=order.user,
+                amount=order.total_price,
+                currency="EGP",
+                payment_gateway="instapay",
+                status="pending",
+                transfer_reference=self.validated_data.get('transfer_reference', ''),
+                transfer_screenshot=self.validated_data.get('transfer_screenshot') or None,
+            )
 
         # Clear cart after successful checkout
         cart_items.delete()

@@ -1,6 +1,9 @@
 from rest_framework.views import APIView
-from rest_framework.permissions import AllowAny, IsAuthenticated
+import logging
+
+from rest_framework.permissions import AllowAny, IsAdminUser, IsAuthenticated
 from apps.utils.helpers import success, error
+from apps.order_management.models import Order
 from .models import Transaction
 from .serializers import (
     TransactionSerializer,
@@ -9,12 +12,14 @@ from .serializers import (
 )
 from .services.paymob_service import PaymobService
 
+logger = logging.getLogger(__name__)
+
 
 class InitiatePaymentView(APIView):
     permission_classes = [AllowAny]
 
     def post(self, request):
-        serializer = InitiatePaymentSerializer(data=request.data)
+        serializer = InitiatePaymentSerializer(data=request.data, context={'request': request})
         if not serializer.is_valid():
             return error(
                 message="Invalid payment initiation data.",
@@ -46,7 +51,11 @@ class InitiatePaymentView(APIView):
                 paymob_data = paymob_res
 
                 transaction.gateway_response = paymob_res
-                transaction.save(update_fields=['gateway_response'])
+                # Paymob's webhook refers to the payment by its own order id
+                transaction.gateway_order_id = str(paymob_res.get('paymob_order_id') or '')
+                transaction.save(update_fields=['gateway_response', 'gateway_order_id'])
+                if transaction.order:
+                    Order.objects.filter(pk=transaction.order_id).update(payment_method=Order.PaymentMethod.PAYMOB)
             except Exception as e:
                 return error(
                     message=f"Paymob initiation error: {str(e)}",
@@ -69,7 +78,8 @@ class InitiatePaymentView(APIView):
 
 
 class VerifyPaymentView(APIView):
-    permission_classes = [AllowAny]
+    """Manual payment status change, for admins only (customers' payments are confirmed by the Paymob webhook)."""
+    permission_classes = [IsAdminUser]
 
     def post(self, request):
         serializer = VerifyPaymentSerializer(data=request.data)
@@ -80,7 +90,7 @@ class VerifyPaymentView(APIView):
                 status_code=400
             )
 
-        transaction = serializer.process_verification()
+        transaction = serializer.process_verification(changed_by=request.user)
         trx_serializer = TransactionSerializer(transaction, context={'request': request})
 
         return success(
@@ -90,66 +100,95 @@ class VerifyPaymentView(APIView):
         )
 
 
+def find_paymob_transaction(obj):
+    """The Paymob payment a callback is about: by our TRX- reference, else by Paymob's order id."""
+    paymob_order = obj.get("order") if isinstance(obj, dict) else None
+    paymob_transactions = Transaction.objects.filter(payment_gateway="paymob")
+
+    merchant_ref = paymob_order.get("merchant_order_id") if isinstance(paymob_order, dict) else None
+    if merchant_ref:
+        found = paymob_transactions.filter(transaction_id=str(merchant_ref)).first()
+        if found:
+            return found
+
+    paymob_order_id = paymob_order.get("id") if isinstance(paymob_order, dict) else paymob_order
+    if paymob_order_id:
+        paymob_order_id = str(paymob_order_id)
+        return (
+            paymob_transactions.filter(gateway_order_id=paymob_order_id).order_by("-created_at").first()
+            # payments started before gateway_order_id was stored
+            or paymob_transactions.filter(gateway_response__paymob_order_id=paymob_order_id).order_by("-created_at").first()
+        )
+    return None
+
+
+def apply_paymob_result(transaction, obj, payload):
+    """Update the payment (and so the order) from a verified Paymob callback. Returns what happened."""
+    if transaction.status == "successful":
+        return "already_paid"  # duplicate callbacks, or a later refund/void notice: never undo a payment here
+    if obj.get("pending") is True and obj.get("success") is not True:
+        return "pending"
+    if obj.get("success") is True:
+        try:
+            paid_cents = int(obj.get("amount_cents"))
+        except (TypeError, ValueError):
+            paid_cents = None
+        if paid_cents != PaymobService.to_cents(transaction.amount):
+            logger.warning(
+                "Paymob amount mismatch for %s: paid %s cents, expected %s",
+                transaction.transaction_id, obj.get("amount_cents"), PaymobService.to_cents(transaction.amount),
+            )
+            transaction.mark_failed(response_data=payload)
+            return "amount_mismatch"
+        transaction.mark_successful(response_data=payload, note="Paid by card (Paymob)")
+        return "successful"
+    transaction.mark_failed(response_data=payload)
+    return "failed"
+
+
 class PaymentWebhookView(APIView):
+    """
+    Paymob "transaction processed" callback (POST, JSON body, ?hmac=... in the URL).
+    Only a callback with a valid HMAC can change a payment; a successful payment moves
+    the order from "Awaiting payment" to "Processing".
+    """
     permission_classes = [AllowAny]
+    authentication_classes = []
 
     def post(self, request):
-        payload = request.data
-        obj = payload.get('obj', payload)
+        payload = request.data if isinstance(request.data, dict) else {}
+        obj = payload.get("obj") if isinstance(payload.get("obj"), dict) else payload
 
-        # 1. Check Paymob specific webhook structure
-        merchant_order_id = (
-            payload.get('merchant_order_id') or
-            obj.get('order', {}).get('merchant_order_id') or
-            payload.get('transaction_id') or
-            payload.get('tran_id') or
-            payload.get('id')
-        )
+        callback_type = payload.get("type")
+        if callback_type and callback_type != "TRANSACTION":
+            return success(data=None, message=f"{callback_type} callback ignored.", status_code=200)
 
-        event_status = (
-            payload.get('success') or
-            obj.get('success') or
-            payload.get('status') or
-            payload.get('event')
-        )
+        paymob = PaymobService()
+        received_hmac = request.query_params.get("hmac") or payload.get("hmac") or obj.get("hmac")
+        if not paymob.verify_hmac(payload, paymob.hmac_secret, received_hmac=received_hmac):
+            logger.warning("Rejected Paymob callback with a missing or invalid HMAC.")
+            return error(message="Invalid HMAC signature.", errors=None, status_code=403)
 
-        # 2. Verify Paymob HMAC if present
-        paymob_service = PaymobService()
-        if 'hmac' in payload or (isinstance(obj, dict) and 'hmac' in obj):
-            if not paymob_service.verify_hmac(payload, paymob_service.hmac_secret):
-                return error(message="Invalid HMAC signature.", errors=None, status_code=400)
-
-        if not merchant_order_id:
-            return error(message="Transaction reference missing in webhook payload.", errors=None, status_code=400)
-
-        try:
-            if str(merchant_order_id).startswith("TRX-"):
-                transaction = Transaction.objects.get(transaction_id=merchant_order_id)
-            else:
-                transaction = Transaction.objects.get(id=merchant_order_id)
-        except Transaction.DoesNotExist:
+        transaction = find_paymob_transaction(obj)
+        if not transaction:
+            logger.warning("Paymob callback for an unknown payment: order %s", obj.get("order"))
             return error(message="Transaction not found.", errors=None, status_code=404)
 
-        if event_status in [True, 'true', 'successful', 'success', 'COMPLETED', 'payment_intent.succeeded']:
-            transaction.mark_successful(response_data=payload)
-        else:
-            transaction.mark_failed(response_data=payload)
-
+        result = apply_paymob_result(transaction, obj, payload)
+        transaction.refresh_from_db()
         return success(
-            data={"transaction_id": transaction.transaction_id, "status": transaction.status},
+            data={"transaction_id": transaction.transaction_id, "status": transaction.status, "result": result},
             message="Webhook processed successfully.",
             status_code=200
         )
 
 
 class TransactionListView(APIView):
-    permission_classes = [AllowAny]
+    """The signed-in customer's own payments."""
+    permission_classes = [IsAuthenticated]
 
     def get(self, request):
-        if request.user and request.user.is_authenticated:
-            transactions = Transaction.objects.filter(user=request.user)
-        else:
-            transactions = Transaction.objects.all()
+        transactions = Transaction.objects.filter(user=request.user)
 
         serializer = TransactionSerializer(transactions, many=True, context={'request': request})
         return success(
@@ -166,6 +205,11 @@ class TransactionDetailView(APIView):
         try:
             transaction = Transaction.objects.get(transaction_id=trx_id)
         except Transaction.DoesNotExist:
+            return error(message="Transaction not found.", errors=None, status_code=404)
+
+        # A customer's payment is visible to that customer (and staff) only
+        user = request.user
+        if transaction.user_id and not (user and user.is_authenticated and (user.pk == transaction.user_id or user.is_staff)):
             return error(message="Transaction not found.", errors=None, status_code=404)
 
         serializer = TransactionSerializer(transaction, context={'request': request})

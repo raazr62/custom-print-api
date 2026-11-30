@@ -90,6 +90,10 @@ class Order(models.Model):
 
     STATUS_CHOICES = Status.choices
 
+    class PaymentMethod(models.TextChoices):
+        PAYMOB = 'paymob', 'Card (Paymob)'
+        INSTAPAY = 'instapay', 'InstaPay / bank transfer'
+
     # Lifecycle: pending_payment -> processing -> out_for_delivery -> delivered.
     # Cancelling is possible until the order is delivered. Delivered / cancelled are final.
     ALLOWED_TRANSITIONS = {
@@ -113,6 +117,8 @@ class Order(models.Model):
     shipping_region = models.CharField(max_length=100, blank=True, default="")
     shipping_fee = models.DecimalField(max_digits=10, decimal_places=2, default=0.00)
     status = models.CharField(max_length=20, choices=Status.choices, default=Status.PENDING_PAYMENT)
+    # How the customer chose to pay at checkout (empty for orders placed before this was recorded)
+    payment_method = models.CharField(max_length=20, choices=PaymentMethod.choices, blank=True, default="")
     shipping_address = models.TextField(null=True, blank=True)
     notes = models.TextField(null=True, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)

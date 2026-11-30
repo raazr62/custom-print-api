@@ -18,6 +18,8 @@ class TransactionSerializer(serializers.ModelSerializer):
             'currency',
             'payment_gateway',
             'status',
+            'transfer_reference',
+            'transfer_screenshot',
             'gateway_response',
             'created_at',
             'updated_at'
@@ -31,17 +33,25 @@ class TransactionSerializer(serializers.ModelSerializer):
 
 class InitiatePaymentSerializer(serializers.Serializer):
     order_id = serializers.CharField()
+    # InstaPay is paid at checkout (with the transfer proof), not through this endpoint
     payment_gateway = serializers.ChoiceField(
-        choices=Transaction.GATEWAY_CHOICES,
-        default='stripe'
+        choices=[('paymob', 'Paymob'), ('cash_on_delivery', 'Cash on Delivery')],
+        default='paymob'
     )
     currency = serializers.CharField(default='USD', max_length=10)
 
     def validate_order_id(self, value):
         try:
-            get_order_by_reference(value)
+            order = get_order_by_reference(value)
         except Order.DoesNotExist:
             raise serializers.ValidationError("Order with this ID or Order Number does not exist.")
+        # Only the customer who placed the order can pay for it
+        request = self.context.get("request")
+        user = getattr(request, "user", None)
+        if order.user_id and not (user and user.is_authenticated and (user.pk == order.user_id or user.is_staff)):
+            raise serializers.ValidationError("Order with this ID or Order Number does not exist.")
+        if order.status != Order.Status.PENDING_PAYMENT:
+            raise serializers.ValidationError("This order doesn't need a payment.")
         return value
 
     def create_transaction(self, user=None):
@@ -76,14 +86,15 @@ class VerifyPaymentSerializer(serializers.Serializer):
             raise serializers.ValidationError("Transaction with this ID does not exist.")
         return value
 
-    def process_verification(self):
+    def process_verification(self, changed_by=None):
         trx_id = self.validated_data['transaction_id']
         status_val = self.validated_data['status']
         response_data = self.validated_data.get('gateway_response')
 
         transaction = Transaction.objects.get(transaction_id=trx_id)
         if status_val == 'successful':
-            transaction.mark_successful(response_data=response_data)
+            transaction.mark_successful(response_data=response_data, changed_by=changed_by,
+                                        note=f"Payment confirmed by {changed_by}" if changed_by else "")
         else:
             transaction.mark_failed(response_data=response_data)
 

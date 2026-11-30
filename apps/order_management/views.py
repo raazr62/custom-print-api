@@ -1,3 +1,4 @@
+from django.db import transaction as db_transaction
 from django.db.models import Sum
 from django.db.models.functions import Coalesce
 from rest_framework.views import APIView
@@ -114,7 +115,9 @@ class CheckoutView(APIView):
         if not serializer.is_valid():
             return error(message="Checkout failed due to invalid data.", errors=serializer.errors, status_code=400)
 
-        order = serializer.save()
+        # The order, its items and any transfer proof are saved together (or not at all)
+        with db_transaction.atomic():
+            order = serializer.save()
         order_serializer = OrderSerializer(order, context={'request': request})
 
         return success(

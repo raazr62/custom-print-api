@@ -1,5 +1,5 @@
 import json
-from django.contrib import admin
+from django.contrib import admin, messages
 from django.utils.html import format_html
 from unfold.admin import ModelAdmin
 from .models import Transaction
@@ -14,11 +14,13 @@ class TransactionAdmin(ModelAdmin):
         'amount_display',
         'payment_gateway',
         'status_badge',
+        'proof',
         'created_at'
     )
+    actions = ('confirm_transfer', 'reject_transfer')
     list_filter = ('status', 'payment_gateway', 'currency', 'created_at')
     search_fields = ('transaction_id', 'order__order_number', 'user__email', 'user__username')
-    readonly_fields = ('transaction_id', 'created_at', 'updated_at', 'formatted_gateway_response')
+    readonly_fields = ('transaction_id', 'gateway_order_id', 'screenshot_preview', 'created_at', 'updated_at', 'formatted_gateway_response')
     fields = (
         'transaction_id',
         'order',
@@ -27,10 +29,53 @@ class TransactionAdmin(ModelAdmin):
         'currency',
         'payment_gateway',
         'status',
+        'transfer_reference',
+        'transfer_screenshot',
+        'screenshot_preview',
+        'gateway_order_id',
         'formatted_gateway_response',
         'created_at',
         'updated_at'
     )
+
+    @admin.display(description='Transfer proof')
+    def proof(self, obj):
+        if obj.payment_gateway != 'instapay':
+            return "-"
+        parts = []
+        if obj.transfer_reference:
+            parts.append(format_html("No. <b>{}</b>", obj.transfer_reference))
+        if obj.transfer_screenshot:
+            parts.append(format_html('<a href="{}" target="_blank" rel="noopener">Screenshot</a>', obj.transfer_screenshot.url))
+        return format_html(" · ".join(["{}"] * len(parts)), *parts) if parts else "-"
+
+    @admin.display(description='Screenshot')
+    def screenshot_preview(self, obj):
+        if obj.transfer_screenshot:
+            return format_html(
+                '<a href="{0}" target="_blank" rel="noopener"><img src="{0}" style="max-width:360px;max-height:480px;border-radius:8px;border:1px solid #ddd" /></a>',
+                obj.transfer_screenshot.url,
+            )
+        return "-"
+
+    @admin.action(description="Confirm transfer received (order -> Processing)")
+    def confirm_transfer(self, request, queryset):
+        done = 0
+        for trx in queryset.filter(payment_gateway='instapay', status='pending'):
+            trx.mark_successful(changed_by=request.user, note=f"InstaPay transfer confirmed by {request.user}")
+            done += 1
+        skipped = queryset.count() - done
+        self.message_user(request, f"{done} transfer(s) confirmed." + (f" {skipped} skipped (not a pending InstaPay transfer)." if skipped else ""),
+                          messages.SUCCESS if done else messages.WARNING)
+
+    @admin.action(description="Reject transfer (payment not received)")
+    def reject_transfer(self, request, queryset):
+        done = 0
+        for trx in queryset.filter(payment_gateway='instapay', status='pending'):
+            trx.mark_failed()
+            done += 1
+        self.message_user(request, f"{done} transfer(s) rejected. The orders stay 'Awaiting payment'.",
+                          messages.SUCCESS if done else messages.WARNING)
 
     @admin.display(description='Order')
     def order_link(self, obj):
