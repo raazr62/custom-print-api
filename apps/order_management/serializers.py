@@ -271,6 +271,8 @@ class AddToCartSerializer(serializers.Serializer):
 
 
 class OrderItemSerializer(serializers.ModelSerializer):
+    # Product photo: the image shown for items ordered without a custom design
+    thumbnail = serializers.SerializerMethodField()
     customized_image_url = serializers.SerializerMethodField()
     customized_front_image_url = serializers.SerializerMethodField()
     customized_back_image_url = serializers.SerializerMethodField()
@@ -285,6 +287,7 @@ class OrderItemSerializer(serializers.ModelSerializer):
             'id',
             'product',
             'product_name',
+            'thumbnail',
             'quantity',
             'price',
             'size',
@@ -303,6 +306,9 @@ class OrderItemSerializer(serializers.ModelSerializer):
             'custom_details',
             'subtotal'
         ]
+
+    def get_thumbnail(self, obj):
+        return get_absolute_media_url(obj.product.thumbnail, self.context.get('request')) if obj.product_id else None
 
     def get_customized_image_url(self, obj):
         return get_absolute_media_url(obj.customized_image, self.context.get('request'))
