@@ -9,49 +9,21 @@ from io import BytesIO
 from django.core.files.base import ContentFile
 from django.conf import settings
 from psd_tools import PSDImage
+from .services.mockup_engine import get_flat_layer_list, is_design_smart_object
 from .utils.public_psd_preview import composite_psd
 
 
-def _get_public_preview_exclusions(psd_obj, default_names):
-    exclude_names = list(default_names or [])
+def design_layer_ids(psd):
+    """
+    The layers that take the customer's design: the same smart objects the mockup
+    engine fills (background / shadow / highlight copies are kept, they are part of
+    the product photo). Layers clipped to them are hidden with them by psd-tools.
 
-    mesh_json = psd_obj.mesh_json
-    if isinstance(mesh_json, dict):
-        mesh_json = mesh_json.get("children", [])
+    Chosen by layer kind, not by name: generic names such as "Layer 1" are often the
+    product photo itself, so a name rule can hide every layer and leave a blank image.
+    """
+    return {layer.layer_id for layer in get_flat_layer_list(psd) if is_design_smart_object(layer)}
 
-    if isinstance(mesh_json, list):
-        for layer in mesh_json:
-            if not isinstance(layer, dict):
-                continue
-            
-            name = layer.get("name")
-            if not name:
-                continue
-
-            name_lower = str(name).lower()
-            
-            # Avoid excluding background
-            if "background" in name_lower:
-                continue
-
-            is_placed = "placedLayer" in layer
-            is_overlay = any(kw in name_lower for kw in ["layer", "shadow", "highlight", "overlay"])
-
-            # Overlay excluder
-            if is_placed or is_overlay:
-                exclude_names.append(str(name))
-
-    # Keep order stable while removing duplicates.
-    seen = set()
-    deduped = []
-    for name in exclude_names:
-        normalized = str(name).strip().lower()
-        if not normalized or normalized in seen:
-            continue
-        seen.add(normalized)
-        deduped.append(name)
-
-    return deduped
 
 # Extract Mesh JSON from PSD file
 @shared_task
@@ -111,16 +83,12 @@ def generate_psd_preview_task(psd_id):
         filename = f"psd_preview_{psd_obj.id}_{uuid.uuid4().hex}.png"
         psd_obj.preview_image.save(filename, ContentFile(buffer.read()), save=False)
 
-        # 2) Public preview (object only)
-        # Exclude the PSD's design/placed layers so the public image shows only the object itself.
-        exclude_names = getattr(
-            settings,
-            "PSD_PUBLIC_PREVIEW_EXCLUDE_LAYER_NAMES",
-            ["Rectangle 1", "front_surface"],
-        )
+        # 2) Public preview (the product without the design area)
         public_preview = composite_psd(
             psd,
-            exclude_layer_names= _get_public_preview_exclusions(psd_obj, list(exclude_names)),
+            exclude_layer_ids=design_layer_ids(psd),
+            # extra layers to hide, by name (optional setting)
+            exclude_layer_names=getattr(settings, "PSD_PUBLIC_PREVIEW_EXCLUDE_LAYER_NAMES", []),
         )
 
         if public_preview is not None:

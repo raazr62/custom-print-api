@@ -3,12 +3,13 @@ import re
 from psd_tools import PSDImage
 
 # Public PSD preview
-def composite_psd(psd: PSDImage, *, exclude_layer_names: list[str] | None = None):
+def composite_psd(psd: PSDImage, *, exclude_layer_names: list[str] | None = None, exclude_layer_ids=None):
     def _norm(value: str) -> str:
         return re.sub(r"[\s_\-]+", "", (value or "").strip().lower())
 
     exclude_exact = {str(n).strip().lower() for n in (exclude_layer_names or []) if n}
     exclude_norm = {_norm(str(n)) for n in (exclude_layer_names or []) if n}
+    exclude_ids = set(exclude_layer_ids or ())
 
     def layer_filter(layer):
         try:
@@ -22,6 +23,9 @@ def composite_psd(psd: PSDImage, *, exclude_layer_names: list[str] | None = None
         except Exception:
             # If visibility can't be determined, keep the layer.
             pass
+
+        if getattr(layer, "layer_id", None) in exclude_ids:
+            return False
 
         try:
             name = (getattr(layer, "name", "") or "").strip().lower()

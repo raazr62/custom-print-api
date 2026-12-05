@@ -309,3 +309,41 @@ class EditorShapeTests(SimpleTestCase):
 
         shape = extract_shapes(self.layer({}))[0]
         self.assertEqual((shape["width"], shape["height"]), (545, 351))
+
+
+class FakeLayer:
+    def __init__(self, layer_id, name, kind="pixel", visible=True):
+        self.layer_id, self.name, self.kind, self.visible = layer_id, name, kind, visible
+
+    def is_group(self):
+        return False
+
+    def is_visible(self):
+        return self.visible
+
+
+class FakePSD(list):
+    """Records which layers composite() would draw."""
+    def composite(self, layer_filter=None):
+        self.drawn = [layer.name for layer in self if layer_filter(layer)]
+        return "image"
+
+
+class PublicPreviewLayerTests(SimpleTestCase):
+    """The public PSD preview hides only the design area, never the product photo."""
+
+    def test_generic_layer_names_are_kept(self):
+        from apps.psd_management.tasks import design_layer_ids
+        from apps.psd_management.utils.public_psd_preview import composite_psd
+
+        # The female hoodie PSDs: the photo is "Layer 1", the design slot "Rectangle 2"
+        psd = FakePSD([
+            FakeLayer(1, "Layer 1"),
+            FakeLayer(2, "Rectangle 2", kind="smartobject"),
+            FakeLayer(3, "Layer 2"),
+            FakeLayer(4, "Background copy 4", kind="smartobject"),  # lighting copy: part of the photo
+            FakeLayer(5, "Layer 1 copy 4", kind="smartobject"),      # design copy (shading over it)
+            FakeLayer(6, "Old", visible=False),
+        ])
+        composite_psd(psd, exclude_layer_ids=design_layer_ids(psd), exclude_layer_names=["front_surface"])
+        self.assertEqual(psd.drawn, ["Layer 1", "Layer 2", "Background copy 4"])
