@@ -10,6 +10,7 @@ from django.core.files.base import ContentFile
 from django.conf import settings
 from psd_tools import PSDImage
 from .services.mockup_engine import get_flat_layer_list, is_design_smart_object
+from .services.baked_view import ensure_baked
 from .utils.public_psd_preview import composite_psd
 
 
@@ -53,6 +54,10 @@ def extract_psd_mesh_task(psd_id):
         # cleanup
         if os.path.exists(temp_path):
             os.remove(temp_path)
+
+        # Bake the render lookup tables now, so the first customer doesn't wait.
+        # A PSD that can't be baked is rendered by MockupEngine as before.
+        ensure_baked(psd_obj)
 
         return "success"
 

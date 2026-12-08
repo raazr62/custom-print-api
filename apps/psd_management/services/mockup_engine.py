@@ -826,20 +826,22 @@ def _placement_bounds(mesh, M, design_size, canvas_size, pad=4):
     return (x0, y0, x1, y1) if x1 > x0 and y1 > y0 else None
 
 
-def warp_and_place(
-    design_img: Image.Image,
+def build_warp_map(
     mesh: dict,
     trnf_quad: np.ndarray,
     local_size: tuple,
     canvas_size: tuple,
+    design_size: tuple,
     supersample: int = 2,
     subdiv: int = 16,
 ):
     """
-    Warps the design onto the PSD canvas using multi-slice Bezier mesh mapping.
+    The lookup table of the multi-slice Bezier mesh warp: for every pixel of
+    the (supersampled) canvas crop, the design pixel that lands there.
 
-    Returns (patch, (x, y)): only the part of the canvas the design can touch
-    and where it goes. The patch is None when the design is off-canvas.
+    Returns a WarpMap, or None when the design is off-canvas. It depends only
+    on the PSD, never on the design's pixels, so it can be built once per PSD
+    and reused (see baked_view.py).
     """
     full_w, full_h = int(round(canvas_size[0])), int(round(canvas_size[1]))
     lw, lh = local_size
@@ -849,11 +851,11 @@ def warp_and_place(
     bounds = _placement_bounds(
         mesh,
         cv2.getPerspectiveTransform(src_rect, dst_quad),
-        design_img.size,
+        design_size,
         (full_w, full_h),
     )
     if bounds is None:
-        return None, (0, 0)
+        return None
 
     # From here on everything is relative to the crop.
     off_x, off_y, right, bottom = bounds
@@ -863,11 +865,7 @@ def warp_and_place(
         src_rect, dst_quad - np.float32([off_x, off_y])
     )
 
-    # Work in premultiplied alpha. Resampling straight RGBA mixes the RGB of
-    # transparent-black border pixels into the design edge, which showed up
-    # as a dark 1-3 px outline around the print area.
-    img_arr = _premultiply(np.array(design_img.convert("RGBA")))
-    img_h, img_w = img_arr.shape[:2]
+    img_w, img_h = design_size
 
     map_x = np.full((ch_s, cw_s), -1.0, dtype=np.float32)
     map_y = np.full((ch_s, cw_s), -1.0, dtype=np.float32)
@@ -942,21 +940,71 @@ def warp_and_place(
                     subdiv=subdiv,
                 )
 
-    # INTER_CUBIC instead of LANCZOS4: less ringing at hard edges.
-    warped_hi = cv2.remap(
-        img_arr,
-        map_x,
-        map_y,
-        interpolation=cv2.INTER_CUBIC,
-        borderMode=cv2.BORDER_CONSTANT,
-        borderValue=(0, 0, 0, 0),
-    )
-    # Supersampling + INTER_AREA already anti-aliases the edge. The old
-    # GaussianBlur on alpha alone is gone: it widened the semi-transparent
-    # band and exposed darkened RGB there.
-    warped = cv2.resize(warped_hi, (cw, ch), interpolation=cv2.INTER_AREA)
+    # Fixed-point maps (1/32 px, OpenCV's own remap precision): half the
+    # memory of float maps and the same output.
+    map1, map2 = cv2.convertMaps(map_x, map_y, cv2.CV_16SC2)
+    return WarpMap(map1, map2, (off_x, off_y), (cw, ch))
 
-    return _unpremultiply_image(warped), (off_x, off_y)
+
+class WarpMap:
+    """A design-independent warp: fixed-point remap tables plus where the crop goes."""
+
+    __slots__ = ("map1", "map2", "origin", "size")
+
+    def __init__(self, map1, map2, origin, size):
+        self.map1, self.map2 = map1, map2
+        self.origin = (int(origin[0]), int(origin[1]))
+        self.size = (int(size[0]), int(size[1]))  # canvas crop (w, h), not supersampled
+
+    def apply(self, design_img: Image.Image) -> Image.Image:
+        """The warped design as an RGBA patch of `size`, to be placed at `origin`."""
+        # Work in premultiplied alpha. Resampling straight RGBA mixes the RGB of
+        # transparent-black border pixels into the design edge, which showed up
+        # as a dark 1-3 px outline around the print area.
+        img_arr = _premultiply(np.array(design_img.convert("RGBA")))
+        # INTER_CUBIC instead of LANCZOS4: less ringing at hard edges.
+        warped_hi = cv2.remap(
+            img_arr,
+            self.map1,
+            self.map2,
+            interpolation=cv2.INTER_CUBIC,
+            borderMode=cv2.BORDER_CONSTANT,
+            borderValue=(0, 0, 0, 0),
+        )
+        # Supersampling + INTER_AREA already anti-aliases the edge. The old
+        # GaussianBlur on alpha alone is gone: it widened the semi-transparent
+        # band and exposed darkened RGB there.
+        warped = cv2.resize(warped_hi, self.size, interpolation=cv2.INTER_AREA)
+        return _unpremultiply_image(warped)
+
+
+def warp_and_place(
+    design_img: Image.Image,
+    mesh: dict,
+    trnf_quad: np.ndarray,
+    local_size: tuple,
+    canvas_size: tuple,
+    supersample: int = 2,
+    subdiv: int = 16,
+):
+    """
+    Warps the design onto the PSD canvas using multi-slice Bezier mesh mapping.
+
+    Returns (patch, (x, y)): only the part of the canvas the design can touch
+    and where it goes. The patch is None when the design is off-canvas.
+    """
+    warp = build_warp_map(
+        mesh,
+        trnf_quad,
+        local_size,
+        canvas_size,
+        design_img.size,
+        supersample=supersample,
+        subdiv=subdiv,
+    )
+    if warp is None:
+        return None, (0, 0)
+    return warp.apply(design_img), warp.origin
 
 
 # ==============================================================================

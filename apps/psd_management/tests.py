@@ -347,3 +347,139 @@ class PublicPreviewLayerTests(SimpleTestCase):
         ])
         composite_psd(psd, exclude_layer_ids=design_layer_ids(psd), exclude_layer_names=["front_surface"])
         self.assertEqual(psd.drawn, ["Layer 1", "Layer 2", "Background copy 4"])
+
+
+
+# ------------------------------------------------------------------------------
+# Baked views
+# ------------------------------------------------------------------------------
+from pathlib import Path  # noqa: E402
+
+from apps.psd_management.services import baked_view, mockup_cache  # noqa: E402
+from apps.psd_management.services.mockup_engine import MockupEngine  # noqa: E402
+
+MUG_PSD = Path(__file__).resolve().parent / "test_data" / "mug_cylinder.psd"
+
+
+def photo(size=(640, 480), seed=1, transparent_border=False):
+    """A busy RGBA picture: gradients, noise and a white margin (Linear Burn's "no ink")."""
+    rng = np.random.default_rng(seed)
+    w, h = size
+    x, y = np.meshgrid(np.linspace(0, 1, w), np.linspace(0, 1, h))
+    a = np.zeros((h, w, 4), np.float32)
+    a[..., 0], a[..., 1], a[..., 2] = 255 * x, 255 * y, 255 * (1 - x * y)
+    a[..., :3] += rng.normal(0, 20, (h, w, 3))
+    a[..., 3] = 255
+    a[:, : w // 8, :3] = 252  # near-white margin
+    if transparent_border:
+        a[: h // 6, :, 3] = 0
+    return Image.fromarray(np.clip(a, 0, 255).astype(np.uint8))
+
+
+class BakedViewTests(SimpleTestCase):
+    """A baked view must draw exactly what MockupEngine draws."""
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.tmp = tempfile.mkdtemp()
+        path = os.path.join(cls.tmp, "view.npz")
+        baked_view.bake(str(MUG_PSD)).save(path)
+        cls.view = baked_view.BakedView.load(path)  # through the file, as in production
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+        super().tearDownClass()
+
+    def test_same_pixels_as_the_engine(self):
+        cases = [
+            (photo(), {}),
+            (photo((300, 900), seed=2), {"fit_mode": "fit"}),
+            (photo(transparent_border=True), {"scale": 0.6, "offset_x": 50, "offset_y": -30}),
+        ]
+        for design, options in cases:
+            with self.subTest(options=options):
+                expected = MockupEngine(str(MUG_PSD), user_image=design, **options).generate()
+                actual = self.view.render(design, **options)
+                self.assertEqual(actual.size, expected.size)
+                self.assertTrue(np.array_equal(np.asarray(actual), np.asarray(expected)))
+
+    def test_render_does_not_change_the_view(self):
+        first = np.asarray(self.view.render(photo(seed=3)))
+        self.view.render(photo(seed=4))
+        self.assertTrue(np.array_equal(np.asarray(self.view.render(photo(seed=3))), first))
+
+
+class RefusingEngine:
+    def __init__(self, *args, **kwargs):
+        raise AssertionError("MockupEngine should not be used")
+
+
+class BakedViewCacheTests(TestCase):
+    def setUp(self):
+        self.media = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.media, ignore_errors=True)
+        override = override_settings(MEDIA_ROOT=self.media)
+        override.enable()
+        self.addCleanup(override.disable)
+        baked_view.clear_memory_cache()
+        self.addCleanup(baked_view.clear_memory_cache)
+        self.product = Product.objects.create(name="Mug", price=10)
+
+    def make_psd(self, content, name="mug.psd"):
+        return ProductPSD.objects.create(
+            product=self.product, psd_name="front", psd_file=ContentFile(content, name=name)
+        )
+
+    def baked_files(self):
+        directory = os.path.join(self.media, baked_view.BAKED_DIR)
+        return sorted(os.listdir(directory)) if os.path.isdir(directory) else []
+
+    def test_renders_from_the_baked_view(self):
+        psd_obj = self.make_psd(MUG_PSD.read_bytes())
+        design = mockup_cache.UploadedDesign(SimpleUploadedFile("d.png", png("red"), "image/png"))
+        with patch.object(mockup_cache, "MockupEngine", RefusingEngine):
+            url = mockup_cache.render_mockup(psd_obj, design)
+        self.assertTrue(os.path.exists(os.path.join(self.media, url)))
+        self.assertEqual(len(self.baked_files()), 1)
+        self.assertTrue(self.baked_files()[0].endswith(".npz"))
+
+    def test_baked_once_and_kept_in_memory(self):
+        psd_obj = self.make_psd(MUG_PSD.read_bytes())
+        first = baked_view.ensure_baked(psd_obj)
+        with patch.object(baked_view, "bake", side_effect=AssertionError("baked twice")):
+            self.assertIs(baked_view.ensure_baked(psd_obj), first)
+            baked_view.clear_memory_cache()
+            self.assertIsNotNone(baked_view.ensure_baked(psd_obj))  # read back from disk
+
+    def test_replaced_psd_gets_a_new_view_and_the_old_one_is_removed(self):
+        psd_obj = self.make_psd(MUG_PSD.read_bytes())
+        baked_view.ensure_baked(psd_obj)
+        old = self.baked_files()
+        psd_obj.mesh_json = {"children": []}  # what the mesh task saves later
+        baked_view.ensure_baked(psd_obj)
+        self.assertEqual(len(self.baked_files()), 1)
+        self.assertNotEqual(self.baked_files(), old)
+
+    def test_unreadable_psd_falls_back_to_the_engine_and_is_not_retried(self):
+        psd_obj = self.make_psd(b"not a psd")
+        self.assertIsNone(baked_view.ensure_baked(psd_obj))
+        self.assertTrue(self.baked_files()[0].endswith(".nobake"))
+        with patch.object(baked_view, "bake", side_effect=AssertionError("retried")):
+            self.assertIsNone(baked_view.ensure_baked(psd_obj))
+
+    def test_without_mask_the_engine_is_used(self):
+        psd_obj = self.make_psd(MUG_PSD.read_bytes())
+        with patch.object(baked_view, "ensure_baked", side_effect=AssertionError("baked view used")),                 patch.object(mockup_cache, "MockupEngine", FakeEngine):
+            mockup_cache.render_mockup(
+                psd_obj,
+                mockup_cache.UploadedDesign(SimpleUploadedFile("d.png", png("red"), "image/png")),
+                use_mask=False,
+            )
+
+    def test_can_be_switched_off(self):
+        psd_obj = self.make_psd(MUG_PSD.read_bytes())
+        with override_settings(BAKED_VIEWS_ENABLED=False):
+            self.assertIsNone(baked_view.ensure_baked(psd_obj))
+        self.assertEqual(self.baked_files(), [])

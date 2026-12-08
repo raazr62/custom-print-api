@@ -8,6 +8,7 @@ name can't be guessed without having the design.
 """
 import hashlib
 import json
+import logging
 import os
 import uuid
 from io import BytesIO
@@ -16,8 +17,10 @@ from pathlib import Path
 from django.conf import settings
 from PIL import Image
 
-from . import mockup_engine, psd_mesh_service
+from . import baked_view, mockup_engine, psd_mesh_service
 from .mockup_engine import MockupEngine
+
+logger = logging.getLogger(__name__)
 
 GENERATED_DIR = "generated"
 
@@ -36,7 +39,7 @@ def _hash_files(*modules):
 
 
 # A changed engine gives new file names, so old renders are never served for it.
-ENGINE_VERSION = _hash_files(mockup_engine, psd_mesh_service)
+ENGINE_VERSION = _hash_files(mockup_engine, psd_mesh_service, baked_view)
 
 
 class UploadedDesign:
@@ -72,6 +75,33 @@ def _cache_key(psd_obj, design, options):
     return hashlib.sha256(serialized.encode("utf-8")).hexdigest()
 
 
+def _render(psd_obj, image, options):
+    """
+    Render from the PSD's baked view when there is one (same picture, several
+    times faster), otherwise straight from the PSD.
+    """
+    if options["use_mask"]:
+        view = baked_view.ensure_baked(psd_obj)
+        if view is not None:
+            try:
+                return view.render(
+                    image,
+                    fit_mode=options["fit_mode"],
+                    scale=options["scale"],
+                    offset_x=options["offset_x"],
+                    offset_y=options["offset_y"],
+                )
+            except Exception:
+                logger.exception("Baked view of PSD %s failed; rendering the PSD", psd_obj.id)
+
+    return MockupEngine(
+        psd_path=psd_obj.psd_file.path,
+        mesh_json=psd_obj.mesh_json,
+        user_image=image,
+        **options,
+    ).generate()
+
+
 def render_mockup(
     psd_obj,
     design,
@@ -99,12 +129,7 @@ def render_mockup(
     output_path = os.path.join(output_dir, filename)
 
     if not os.path.exists(output_path):
-        image = MockupEngine(
-            psd_path=psd_obj.psd_file.path,
-            mesh_json=psd_obj.mesh_json,
-            user_image=design.image,
-            **options,
-        ).generate()
+        image = _render(psd_obj, design.image, options)
 
         # Write under a temporary name first: a half-written file is never
         # served, and two requests rendering the same design can't collide.
